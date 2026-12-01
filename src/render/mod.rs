@@ -20,6 +20,8 @@ const INTERPOLATION_INTERVAL_FRACTION: f32 = 0.9;
 const SLEEP_FADE_SECONDS: f32 = 0.12;
 const RAINBOW_DECAY_RATE: f32 = 0.35;
 const HIGHLIGHT_HEIGHT: f32 = 0.018;
+// AI Fix - 2026-12-01 13:43 - 限制满幅柱体高度为屏幕高度的 80%
+const BAR_MAX_HEIGHT_FRACTION: f32 = 0.8;
 const MAX_EXPECTED_BANDS: usize = 128;
 const VERTEX_SHADER: &str = "#version 330 core\nlayout(location = 0) in vec2 a_position;\nlayout(location = 1) in vec4 a_color;\nout vec4 v_color;\nvoid main() {\n    gl_Position = vec4(a_position, 0.0, 1.0);\n    v_color = a_color;\n}\n";
 const FRAGMENT_SHADER: &str = "#version 330 core\nin vec4 v_color;\nout vec4 color;\nvoid main() {\n    // Output premultiplied alpha so GtkGLArea content composites correctly over a transparent\n    // window: straight-alpha output from SRC_ALPHA blending would be squared here.\n    color = vec4(v_color.rgb * v_color.a, v_color.a);\n}\n";
@@ -361,14 +363,14 @@ impl GlRenderer {
         let gap = (width * 0.18).min(0.025);
         for index in 0..self.displayed_levels.len() {
             let level = self.displayed_levels[index];
-            // AI Fix - 2026-12-01 11:05 - 每根柱子围绕自身中心收窄 5%，高度覆盖完整绘制区域
+            // AI Fix - 2026-12-01 11:05 - 每根柱子围绕自身中心收窄 5%
             let color_left = -1.0 + index as f32 * width + gap * 0.5;
             let color_right = -1.0 + (index + 1) as f32 * width - gap * 0.5;
             let inset = (color_right - color_left) * 0.025;
             let left = color_left + inset;
             let right = color_right - inset;
             let bottom = -1.0;
-            let top = bottom + 2.0 * finite_level(level);
+            let top = bottom + 2.0 * BAR_MAX_HEIGHT_FRACTION * finite_level(level);
 
             let left_rgb = color::rainbow_rgb((color_left + 1.0) * 0.5, self.rainbow_phase);
             let right_rgb = color::rainbow_rgb((color_right + 1.0) * 0.5, self.rainbow_phase);
@@ -721,9 +723,9 @@ mod tests {
         }
     }
 
-    // AI Fix - 2026-12-01 11:05 - 验证每根柱子围绕自身中心收窄且满幅覆盖整个绘制高度
+    // AI Fix - 2026-12-01 13:43 - 验证柱宽居中收窄且满幅时高度限制为屏幕的 80%
     #[test]
-    fn bars_use_centered_width_and_full_height() {
+    fn bars_use_centered_width_and_eighty_percent_height() {
         let mut renderer = renderer_with_levels(&[1.0]);
         renderer.build_bars(1.0);
         let vertices: Vec<_> = renderer
@@ -744,7 +746,7 @@ mod tests {
         assert!((min_x + 0.938125).abs() < 0.000_01);
         assert!((max_x - 0.938125).abs() < 0.000_01);
         assert_eq!(min_y, -1.0);
-        assert_eq!(max_y, 1.0);
+        assert!((max_y - 0.6).abs() < 0.000_01);
 
         let mut two_bars = renderer_with_levels(&[0.0, 0.0]);
         two_bars.build_bars(1.0);
