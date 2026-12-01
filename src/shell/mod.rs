@@ -141,6 +141,15 @@ fn build_window(
     window.set_focusable(false);
     window.set_can_target(false);
 
+    // AI Fix - 2026-12-01 11:22 - 将 Wayland surface 输入区域设为空，使鼠标事件穿透到下层
+    window.connect_realize(|window| {
+        if let Some(surface) = window.surface() {
+            surface.set_input_region(Some(&gtk::cairo::Region::create()));
+        } else {
+            eprintln!("fft-plug: could not set an empty input region: surface unavailable");
+        }
+    });
+
     window.init_layer_shell();
     window.set_namespace(Some(LAYER_NAMESPACE));
     window.set_layer(Layer::Bottom);

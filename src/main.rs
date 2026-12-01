@@ -3,7 +3,7 @@ use std::error::Error;
 use clap::{Parser, ValueEnum};
 #[cfg(feature = "desktop")]
 use fft_plug::dsp::DspConfig;
-use fft_plug::dsp::DynamicsProfile;
+use fft_plug::dsp::{BandAggregation, DynamicsProfile};
 
 #[cfg(feature = "desktop")]
 mod audio;
@@ -23,6 +23,22 @@ enum DynamicsArg {
     Soft,
     Balanced,
     Punchy,
+}
+
+// AI Fix - 2026-12-01 11:16 - 增加频段聚合方式对照参数
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum AggregationArg {
+    Max,
+    Rms,
+}
+
+impl From<AggregationArg> for BandAggregation {
+    fn from(value: AggregationArg) -> Self {
+        match value {
+            AggregationArg::Max => Self::Max,
+            AggregationArg::Rms => Self::Rms,
+        }
+    }
 }
 
 impl From<DynamicsArg> for DynamicsProfile {
@@ -46,8 +62,13 @@ struct Cli {
     mode: Mode,
 
     /// Choose the DSP attack/release response profile.
-    #[arg(long, value_enum, default_value = "punchy")]
+    // AI Fix - 2026-12-01 11:24 - 默认使用较平缓的动态响应
+    #[arg(long, value_enum, default_value = "balanced")]
     dynamics: DynamicsArg,
+
+    /// Choose how FFT bins are combined within each frequency band.
+    #[arg(long, value_enum, default_value = "max")]
+    aggregation: AggregationArg,
 
     /// Print one low-frequency diagnostic snapshot per second.
     #[arg(long)]
@@ -67,7 +88,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "desktop")]
     {
         let config = DspConfig::default().with_dynamics(cli.dynamics.into());
-        let pipeline = fft_plug::pipeline::Pipeline::start(config)?;
+        let pipeline =
+            fft_plug::pipeline::Pipeline::start_with_aggregation(config, cli.aggregation.into())?;
         let status = std::sync::Arc::new(audio::AudioStatus::new());
         let mut capture =
             match audio::AudioCapture::start(pipeline.ring(), std::sync::Arc::clone(&status)) {

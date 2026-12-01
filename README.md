@@ -45,9 +45,15 @@ cargo run -- --debug --mode bars
 cargo run -- --mode bars --dynamics soft
 cargo run -- --mode bars --dynamics balanced
 cargo run -- --mode bars --dynamics punchy
+cargo run -- --mode bars --aggregation max
+cargo run -- --mode bars --aggregation rms
 ```
 
-`--dynamics` 默认为 `punchy`，可选 `soft`、`balanced`、`punchy`。发布构建后可直接运行 `target/release/fft-plug --mode bars --dynamics punchy`。
+<!-- AI Fix - 2026-12-01 11:24 - 更新默认动态平滑参数 -->
+`--dynamics` 默认为 `balanced`，可选 `soft`、`balanced`、`punchy`。发布构建后可直接运行 `target/release/fft-plug --mode bars --dynamics punchy`。
+
+<!-- AI Fix - 2026-12-01 11:16 - 说明 Max 和 RMS 频段聚合的对照方法 -->
+`--aggregation` 默认为 `max`：取频段内最强的 FFT 分量；选择 `rms` 时，对频段内各分量的线性幅度求均方根，再转换成 dB。RMS 会降低宽频段中单个窄峰的高度，两种模式使用相同的 dB 范围和平滑参数。
 
 音频流通过 PipeWire 的默认输出 monitor 自动连接。程序优先请求交错 `F32`，但仍从实际协商结果读取采样率、声道数和格式；当前采集回调支持常见交错与平面整数、浮点格式，并将多声道混合为单声道。音频只在内存中经过固定容量、有序的 PCM FIFO；FIFO 过载时丢弃最旧的 READY block 并标记 discontinuity，DSP 会在下一个 block 前重置分析窗口。DSP 只向 UI 发布最新频谱快照，并在无 PCM 时阻塞等待、由新 block 事件唤醒。
 
@@ -60,7 +66,7 @@ cargo run -- --mode bars --dynamics punchy
 - 自动捕获 PipeWire 当前默认输出的 monitor；
 - 从实际协商结果读取采样率、声道数和格式，不硬编码 48 kHz / stereo；
 - 多声道混合为单声道，使用 Hann 窗和实数 FFT 生成频谱；
-- 将 FFT bin 聚合为视觉频段，并使用 dB 标尺和可选的 `soft` / `balanced` / `punchy` attack/release 平滑；默认是 `punchy`（15 ms / 120 ms）；
+- 将 FFT bin 聚合为视觉频段，并使用 dB 标尺和可选的 `soft` / `balanced` / `punchy` attack/release 平滑；默认是 `balanced`（25 ms / 150 ms）；
 - 提供 `bars` 与 `curve` 两种显示模式；
 <!-- AI Fix - 2026-11-16 10:43 - 记录 Renderer 自适应 snapshot 插值 -->
 - renderer 不再重复执行 45/220 ms 音乐动态，而是按实际 snapshot 到达间隔进行 8–50 ms 的自适应插值；
@@ -286,6 +292,9 @@ height / width   由 compositor 根据 output 协商，覆盖完整输出区域
 柱状图最高可延伸到屏幕顶部；每根柱子以自身中心为轴，宽度收窄 5%。
 
 普通窗口可以遮挡它；这属于产品设计，不是缺陷。
+
+<!-- AI Fix - 2026-12-01 11:22 - 说明 surface 输入穿透行为 -->
+频谱图不接收鼠标输入，点击会传给其下方的窗口或桌面组件。
 
 ## 实际目录
 

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use crate::dsp::{Analyzer, DspConfig, DspError, SpectrumSnapshot};
+use crate::dsp::{Analyzer, BandAggregation, DspConfig, DspError, SpectrumSnapshot};
 
 pub const PCM_RING_SLOTS: usize = 8;
 pub const MAX_PCM_FRAMES: usize = 8192;
@@ -462,6 +462,14 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn start(config: DspConfig) -> Result<Arc<Self>, PipelineError> {
+        Self::start_with_aggregation(config, BandAggregation::Max)
+    }
+
+    // AI Fix - 2026-12-01 11:16 - 保持原启动接口的 Max 默认值并将聚合选择传入 worker
+    pub fn start_with_aggregation(
+        config: DspConfig,
+        aggregation: BandAggregation,
+    ) -> Result<Arc<Self>, PipelineError> {
         let ring = Arc::new(PcmRing::new(MAX_PCM_FRAMES)?);
         let snapshots = Arc::new(SnapshotStore::new());
         let activity = Arc::new(ActivitySignal::new());
@@ -483,6 +491,7 @@ impl Pipeline {
                     worker_stop,
                     config,
                     worker_metrics,
+                    aggregation,
                 )
             })
             .map_err(PipelineError::Worker)?;
@@ -624,6 +633,7 @@ fn run_dsp_worker(
     stop: Arc<AtomicBool>,
     config: DspConfig,
     metrics: Arc<PipelineMetrics>,
+    aggregation: BandAggregation,
 ) {
     let mut analyzer: Option<Analyzer> = None;
     let mut silence = SilenceTracker::sleeping();
@@ -649,7 +659,9 @@ fn run_dsp_worker(
                     .as_ref()
                     .is_none_or(|current: &Analyzer| current.sample_rate() != sample_rate)
                 {
-                    analyzer = Analyzer::new(sample_rate, config.clone()).ok();
+                    analyzer =
+                        Analyzer::new_with_aggregation(sample_rate, config.clone(), aggregation)
+                            .ok();
                 }
 
                 let peak = samples

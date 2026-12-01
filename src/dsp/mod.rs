@@ -12,14 +12,23 @@ pub const DEFAULT_BAND_COUNT: usize = 64;
 pub const DEFAULT_MIN_FREQUENCY: f32 = 20.0;
 pub const DEFAULT_MAX_FREQUENCY: f32 = 20_000.0;
 pub const DEFAULT_MIN_DB: f32 = -80.0;
-pub const DEFAULT_ATTACK_SECONDS: f32 = 0.015;
-pub const DEFAULT_RELEASE_SECONDS: f32 = 0.12;
+// AI Fix - 2026-12-01 11:24 - 默认采用较平缓的上升和下降时间常数
+pub const DEFAULT_ATTACK_SECONDS: f32 = 0.025;
+pub const DEFAULT_RELEASE_SECONDS: f32 = 0.15;
+
+// AI Fix - 2026-12-01 11:16 - 提供频段峰值与线性幅度 RMS 的可选聚合
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BandAggregation {
+    #[default]
+    Max,
+    Rms,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DynamicsProfile {
     Soft,
-    Balanced,
     #[default]
+    Balanced,
     Punchy,
 }
 
@@ -204,6 +213,7 @@ pub fn mix_interleaved_to_mono(
 
 pub struct Analyzer {
     config: DspConfig,
+    aggregation: BandAggregation,
     sample_rate: u32,
     fft: Arc<dyn RealToComplex<f32>>,
     fft_input: Vec<f32>,
@@ -219,6 +229,15 @@ pub struct Analyzer {
 
 impl Analyzer {
     pub fn new(sample_rate: u32, config: DspConfig) -> Result<Self, DspError> {
+        Self::new_with_aggregation(sample_rate, config, BandAggregation::Max)
+    }
+
+    // AI Fix - 2026-12-01 11:16 - 保持原构造器的 Max 默认值并允许选择 RMS
+    pub fn new_with_aggregation(
+        sample_rate: u32,
+        config: DspConfig,
+        aggregation: BandAggregation,
+    ) -> Result<Self, DspError> {
         validate_config(sample_rate, &config)?;
 
         let mut planner = RealFftPlanner::<f32>::new();
@@ -249,6 +268,7 @@ impl Analyzer {
             raw_band_levels: vec![config.min_db; band_ranges.len()],
             samples: VecDeque::with_capacity(config.fft_size),
             config,
+            aggregation,
             sample_rate,
             fft,
             fft_input,
@@ -312,17 +332,41 @@ impl Analyzer {
         self.raw_band_levels.fill(self.config.min_db);
         for (band_index, range) in self.band_ranges.iter().enumerate() {
             let mut peak_db = self.config.min_db;
+            let mut squared_sum = 0.0_f64;
+            let mut bin_count = 0_u32;
             for bin in range.start_bin..=range.end_bin {
                 let Some(value) = self.fft_output.get(bin) else {
                     continue;
                 };
-                peak_db = peak_db.max(magnitude_to_db(
-                    value.norm(),
-                    bin,
-                    self.config.fft_size,
-                    self.window_gain,
-                    self.config.min_db,
-                ));
+                match self.aggregation {
+                    BandAggregation::Max => {
+                        peak_db = peak_db.max(magnitude_to_db(
+                            value.norm(),
+                            bin,
+                            self.config.fft_size,
+                            self.window_gain,
+                            self.config.min_db,
+                        ));
+                    }
+                    BandAggregation::Rms => {
+                        // AI Fix - 2026-12-01 11:16 - 在线性幅度域求均方根，再转换为 dB
+                        let is_nyquist =
+                            self.config.fft_size % 2 == 0 && bin == self.config.fft_size / 2;
+                        let scale = if bin == 0 || is_nyquist { 1.0 } else { 2.0 };
+                        let amplitude = f64::from(value.re).hypot(f64::from(value.im)) * scale
+                            / f64::from(self.window_gain);
+                        if amplitude.is_finite() {
+                            squared_sum += amplitude * amplitude;
+                        }
+                        bin_count += 1;
+                    }
+                }
+            }
+            if self.aggregation == BandAggregation::Rms && bin_count > 0 {
+                let rms = (squared_sum / f64::from(bin_count)).sqrt();
+                let floor = 10.0_f64.powf(f64::from(self.config.min_db) / 20.0);
+                peak_db = (20.0 * rms.max(floor).log10()).clamp(f64::from(self.config.min_db), 0.0)
+                    as f32;
             }
             self.raw_band_levels[band_index] = finite_or(peak_db, self.config.min_db);
         }
@@ -526,6 +570,54 @@ mod tests {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .expect("bands are not empty")
+    }
+
+    // AI Fix - 2026-12-01 11:16 - 验证单频在宽频段内按线性幅度求均方根
+    #[test]
+    fn rms_aggregation_reduces_a_sparse_tone_in_a_wide_band() {
+        let config = DspConfig {
+            band_count: 1,
+            ..test_config()
+        };
+        let mut analyzer =
+            Analyzer::new_with_aggregation(48_000, config.clone(), BandAggregation::Rms)
+                .expect("valid analyzer");
+        let tone = sine_wave(48_000, 750.0, 4096 * 8);
+        let snapshot = analyzer
+            .process(&tone)
+            .expect("tone should process")
+            .expect("complete window");
+        // 750 Hz is FFT-bin aligned; the Hann window spreads its power over roughly
+        // three bins. RMS over the approximately 1705 bins gives about -30.6 dB.
+        assert!((-32.0..=-29.0).contains(&snapshot.bands[0].level_db));
+
+        let mut max_analyzer = Analyzer::new(48_000, config).expect("valid analyzer");
+        let max = max_analyzer
+            .process(&tone)
+            .expect("valid tone")
+            .expect("window");
+        assert!(max.bands[0].level_db > -2.0);
+    }
+
+    // AI Fix - 2026-12-01 11:16 - 验证 RMS 静音和非有限输入始终输出有限值
+    #[test]
+    fn rms_aggregation_handles_silence_and_non_finite_samples() {
+        let mut analyzer =
+            Analyzer::new_with_aggregation(48_000, test_config(), BandAggregation::Rms)
+                .expect("valid analyzer");
+        let mut samples = vec![0.0; 4096];
+        samples[0] = f32::NAN;
+        samples[1] = f32::INFINITY;
+        let snapshot = analyzer
+            .process(&samples)
+            .expect("valid samples")
+            .expect("window");
+        assert!(
+            snapshot
+                .bands
+                .iter()
+                .all(|band| { band.level_db == -80.0 && band.normalized_level == 0.0 })
+        );
     }
 
     #[test]
@@ -778,8 +870,10 @@ mod tests {
         assert_eq!(DynamicsProfile::Balanced.release_seconds(), 0.15);
         assert_eq!(DynamicsProfile::Punchy.attack_seconds(), 0.015);
         assert_eq!(DynamicsProfile::Punchy.release_seconds(), 0.12);
-        assert_eq!(DspConfig::default().attack_seconds, 0.015);
-        assert_eq!(DspConfig::default().release_seconds, 0.12);
+        // AI Fix - 2026-12-01 11:24 - 验证默认动态响应与 balanced 一致
+        assert_eq!(DspConfig::default().attack_seconds, 0.025);
+        assert_eq!(DspConfig::default().release_seconds, 0.15);
+        assert_eq!(DynamicsProfile::default(), DynamicsProfile::Balanced);
 
         let balanced = DspConfig::default().with_dynamics(DynamicsProfile::Balanced);
         assert_eq!(balanced.attack_seconds, 0.025);
