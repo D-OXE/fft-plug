@@ -361,13 +361,17 @@ impl GlRenderer {
         let gap = (width * 0.18).min(0.025);
         for index in 0..self.displayed_levels.len() {
             let level = self.displayed_levels[index];
-            let left = -1.0 + index as f32 * width + gap * 0.5;
-            let right = -1.0 + (index + 1) as f32 * width - gap * 0.5;
-            let bottom = -0.98;
-            let top = bottom + 1.92 * finite_level(level);
+            // AI Fix - 2026-12-01 11:05 - 每根柱子围绕自身中心收窄 5%，高度覆盖完整绘制区域
+            let color_left = -1.0 + index as f32 * width + gap * 0.5;
+            let color_right = -1.0 + (index + 1) as f32 * width - gap * 0.5;
+            let inset = (color_right - color_left) * 0.025;
+            let left = color_left + inset;
+            let right = color_right - inset;
+            let bottom = -1.0;
+            let top = bottom + 2.0 * finite_level(level);
 
-            let left_rgb = color::rainbow_rgb((left + 1.0) * 0.5, self.rainbow_phase);
-            let right_rgb = color::rainbow_rgb((right + 1.0) * 0.5, self.rainbow_phase);
+            let left_rgb = color::rainbow_rgb((color_left + 1.0) * 0.5, self.rainbow_phase);
+            let right_rgb = color::rainbow_rgb((color_right + 1.0) * 0.5, self.rainbow_phase);
             let left_bottom =
                 material_color(left_rgb, 0.72, color::MATERIAL_ALPHA * lifecycle_alpha);
             let right_bottom =
@@ -715,6 +719,43 @@ mod tests {
             assert!((-1.0..=1.0).contains(&vertex[1]));
             assert!(vertex[2..].iter().all(|value| (0.0..=1.0).contains(value)));
         }
+    }
+
+    // AI Fix - 2026-12-01 11:05 - 验证每根柱子围绕自身中心收窄且满幅覆盖整个绘制高度
+    #[test]
+    fn bars_use_centered_width_and_full_height() {
+        let mut renderer = renderer_with_levels(&[1.0]);
+        renderer.build_bars(1.0);
+        let vertices: Vec<_> = renderer
+            .vertex_data
+            .chunks_exact(FLOATS_PER_VERTEX)
+            .collect();
+        let min_x = vertices.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min);
+        let max_x = vertices
+            .iter()
+            .map(|v| v[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = vertices.iter().map(|v| v[1]).fold(f32::INFINITY, f32::min);
+        let max_y = vertices
+            .iter()
+            .map(|v| v[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        assert!((min_x + 0.938125).abs() < 0.000_01);
+        assert!((max_x - 0.938125).abs() < 0.000_01);
+        assert_eq!(min_y, -1.0);
+        assert_eq!(max_y, 1.0);
+
+        let mut two_bars = renderer_with_levels(&[0.0, 0.0]);
+        two_bars.build_bars(1.0);
+        let first_left = two_bars.vertex_data[0];
+        let first_right = two_bars.vertex_data[FLOATS_PER_VERTEX];
+        let second_left = two_bars.vertex_data[6 * FLOATS_PER_VERTEX];
+        let second_right = two_bars.vertex_data[7 * FLOATS_PER_VERTEX];
+        assert!((first_left + 0.963125).abs() < 0.000_01);
+        assert!((first_right + 0.036875).abs() < 0.000_01);
+        assert!((second_left - 0.036875).abs() < 0.000_01);
+        assert!((second_right - 0.963125).abs() < 0.000_01);
     }
 
     #[test]

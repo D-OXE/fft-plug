@@ -276,12 +276,14 @@ MVP 默认：
 
 ```text
 layer            bottom
-exclusive zone   0
+exclusive zone   -1（不占用空间，并覆盖其他面板的保留区域）
 keyboard focus   none
-anchor           left + right + bottom
-height           320 logical px
-width            由 compositor 根据 output 协商
+anchor           left + right + top + bottom
+height / width   由 compositor 根据 output 协商，覆盖完整输出区域
 ```
+
+<!-- AI Fix - 2026-12-01 11:05 - 说明全屏高度与单个柱体宽度 -->
+柱状图最高可延伸到屏幕顶部；每根柱子以自身中心为轴，宽度收窄 5%。
 
 普通窗口可以遮挡它；这属于产品设计，不是缺陷。
 

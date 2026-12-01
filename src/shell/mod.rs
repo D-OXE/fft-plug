@@ -14,7 +14,6 @@ use crate::audio::AudioStatus;
 use crate::render::{GlRenderer, RenderMode};
 
 const LAYER_NAMESPACE: &str = "fft-plug";
-const DEFAULT_HEIGHT: i32 = 320;
 const SLEEP_WAKE_POLL: Duration = Duration::from_millis(80);
 const DEBUG_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -134,9 +133,9 @@ fn build_window(
     let window = gtk::ApplicationWindow::builder()
         .application(application)
         .decorated(false)
-        // 左右 anchor 同时启用时，0 表示把宽度交给 layer-shell/compositor 协商。
+        // AI Fix - 2026-12-01 11:02 - 四边锚定时由 compositor 分配整个输出区域
         .default_width(0)
-        .default_height(DEFAULT_HEIGHT)
+        .default_height(0)
         .build();
     window.add_css_class("fft-plug");
     window.set_focusable(false);
@@ -147,8 +146,10 @@ fn build_window(
     window.set_layer(Layer::Bottom);
     window.set_anchor(Edge::Left, true);
     window.set_anchor(Edge::Right, true);
+    window.set_anchor(Edge::Top, true);
     window.set_anchor(Edge::Bottom, true);
-    window.set_exclusive_zone(0);
+    // AI Fix - 2026-12-01 11:05 - 不占用桌面空间并延伸至其他面板保留区
+    window.set_exclusive_zone(-1);
     window.set_keyboard_mode(KeyboardMode::None);
 
     install_transparent_css();
