@@ -11,7 +11,8 @@ pub const DEFAULT_HOP_SIZE: usize = 512;
 pub const DEFAULT_BAND_COUNT: usize = 64;
 pub const DEFAULT_MIN_FREQUENCY: f32 = 20.0;
 pub const DEFAULT_MAX_FREQUENCY: f32 = 20_000.0;
-pub const DEFAULT_MIN_DB: f32 = -80.0;
+// AI Fix - 2026-12-02 10:48 - 将默认显示范围收窄到 -60 至 0 dB
+pub const DEFAULT_MIN_DB: f32 = -60.0;
 // AI Fix - 2026-12-01 11:24 - 默认采用较平缓的上升和下降时间常数
 pub const DEFAULT_ATTACK_SECONDS: f32 = 0.025;
 pub const DEFAULT_RELEASE_SECONDS: f32 = 0.15;
@@ -572,6 +573,16 @@ mod tests {
             .expect("bands are not empty")
     }
 
+    // AI Fix - 2026-12-02 10:48 - 验证默认 dB 下限和中间电平的高度映射
+    #[test]
+    fn default_level_mapping_uses_sixty_db_range() {
+        let floor = DspConfig::default().min_db;
+        assert_eq!(floor, -60.0);
+        assert_eq!(normalize_db(-60.0, floor), 0.0);
+        assert!((normalize_db(-40.0, floor) - 1.0 / 3.0).abs() < 0.000_01);
+        assert_eq!(normalize_db(0.0, floor), 1.0);
+    }
+
     // AI Fix - 2026-12-01 11:16 - 验证单频在宽频段内按线性幅度求均方根
     #[test]
     fn rms_aggregation_reduces_a_sparse_tone_in_a_wide_band() {
@@ -616,7 +627,7 @@ mod tests {
             snapshot
                 .bands
                 .iter()
-                .all(|band| { band.level_db == -80.0 && band.normalized_level == 0.0 })
+                .all(|band| { band.level_db == -60.0 && band.normalized_level == 0.0 })
         );
     }
 
@@ -631,7 +642,7 @@ mod tests {
         assert!(snapshot.bands.iter().all(|band| {
             band.level_db.is_finite()
                 && band.normalized_level.is_finite()
-                && band.level_db == -80.0
+                && band.level_db == -60.0
                 && band.normalized_level == 0.0
         }));
     }
@@ -651,7 +662,7 @@ mod tests {
         assert!(snapshot.bands.iter().all(|band| {
             band.level_db.is_finite()
                 && band.normalized_level.is_finite()
-                && band.level_db == -80.0
+                && band.level_db == -60.0
                 && band.normalized_level == 0.0
         }));
     }

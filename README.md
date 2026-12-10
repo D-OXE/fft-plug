@@ -55,6 +55,9 @@ cargo run -- --mode bars --aggregation rms
 <!-- AI Fix - 2026-12-01 11:16 - 说明 Max 和 RMS 频段聚合的对照方法 -->
 `--aggregation` 默认为 `max`：取频段内最强的 FFT 分量；选择 `rms` 时，对频段内各分量的线性幅度求均方根，再转换成 dB。RMS 会降低宽频段中单个窄峰的高度，两种模式使用相同的 dB 范围和平滑参数。
 
+<!-- AI Fix - 2026-12-10 08:35 - 同步当前显示范围和柱体相邻平滑比例 -->
+显示范围为 -60～0 dB。柱状图在绘制时将相邻柱高按 1:12:1 加权平滑；这项空间平滑不改变频段划分或 DSP 快照。
+
 音频流通过 PipeWire 的默认输出 monitor 自动连接。程序优先请求交错 `F32`，但仍从实际协商结果读取采样率、声道数和格式；当前采集回调支持常见交错与平面整数、浮点格式，并将多声道混合为单声道。音频只在内存中经过固定容量、有序的 PCM FIFO；FIFO 过载时丢弃最旧的 READY block 并标记 discontinuity，DSP 会在下一个 block 前重置分析窗口。DSP 只向 UI 发布最新频谱快照，并在无 PCM 时阻塞等待、由新 block 事件唤醒。
 
 `--debug` 每秒输出一次低频诊断快照，包含 PipeWire session/reconnect 计数、callback、PCM 写入/消费/队列/overrun、DSP frame、snapshot age、activity、渲染帧、frame age 以及 surface 逻辑尺寸；启动时另外输出一次 `gl.vendor`、`gl.renderer`、`gl.version`，用于区分驱动层与 GTK/EGL 层问题。当前尚未提供设备选择参数、多显示器选择参数或配置文件；这些属于后续工作。没有 Wayland layer-shell 会话时，程序会给出可重试的启动错误。

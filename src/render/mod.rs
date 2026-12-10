@@ -362,7 +362,11 @@ impl GlRenderer {
         let width = 2.0 / count as f32;
         let gap = (width * 0.18).min(0.025);
         for index in 0..self.displayed_levels.len() {
-            let level = self.displayed_levels[index];
+            // AI Fix - 2026-12-02 10:48 - 仅对显示柱高进行相邻频段加权平滑
+            let current = finite_level(self.displayed_levels[index]);
+            let previous = finite_level(self.displayed_levels[index.saturating_sub(1)]);
+            let next = finite_level(self.displayed_levels[(index + 1).min(count - 1)]);
+            let level = (previous + 12.0 * current + next) / 14.0;
             // AI Fix - 2026-12-01 11:05 - 每根柱子围绕自身中心收窄 5%
             let color_left = -1.0 + index as f32 * width + gap * 0.5;
             let color_right = -1.0 + (index + 1) as f32 * width - gap * 0.5;
@@ -702,14 +706,26 @@ mod tests {
         assert!(age <= 1_000);
     }
 
+    // AI Fix - 2026-12-10 08:35 - 同步当前 1:12:1 平滑的几何预期
+    #[test]
+    fn bars_smooth_adjacent_levels_without_changing_snapshot() {
+        let mut renderer = renderer_with_levels(&[0.2, 1.0, 0.2]);
+        renderer.build_bars(1.0);
+        let top = |bar: usize| renderer.vertex_data[(bar * 12 + 2) * FLOATS_PER_VERTEX + 1];
+        assert!((top(0) - (-0.588_571_4)).abs() < 0.000_01);
+        assert!((top(1) - 0.417_142_9).abs() < 0.000_01);
+        assert!((top(2) - (-0.588_571_4)).abs() < 0.000_01);
+        assert_eq!(renderer.displayed_levels, [0.2, 1.0, 0.2]);
+    }
+
     #[test]
     fn bars_keep_vertex_data_finite_and_add_only_expected_geometry() {
         let mut renderer = renderer_with_levels(&[0.0, 0.25, 1.0, f32::NAN]);
         renderer.build_bars(0.92);
 
-        // One body per band and one highlight for each positive band. The pixels between bars
-        // stay fully transparent, so gaps remain clear over the wallpaper.
-        let expected_vertices = (4 + 2) * 6;
+        // AI Fix - 2026-12-02 10:48 - 相邻平滑使这组输入的四根柱均有正高度
+        // One body and highlight per band; the gaps stay transparent over the wallpaper.
+        let expected_vertices = (4 + 4) * 6;
         assert_eq!(renderer.vertex_count as usize, expected_vertices);
         assert_eq!(
             renderer.vertex_data.len(),
