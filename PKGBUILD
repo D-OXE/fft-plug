@@ -5,7 +5,8 @@
 # The tarball is not committed (see .gitignore), so its hash is intentionally SKIP.
 pkgname=fft-plug
 pkgver=0.1.0
-pkgrel=1
+# AI Fix - 2026-12-12 17:35 - 新包包含通用 systemd 用户服务及 OpenGL 提交配置
+pkgrel=2
 pkgdesc="Real-time PipeWire spectrum visualizer for niri and Wayland"
 arch=('x86_64')
 license=('MIT')
@@ -38,4 +39,5 @@ package() {
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 niri/fft-plug.kdl "$pkgdir/usr/share/doc/$pkgname/niri-fft-plug.kdl"
+  install -Dm644 config/systemd/user/fft.service "$pkgdir/usr/lib/systemd/user/fft.service"
 }

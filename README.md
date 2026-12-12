@@ -251,11 +251,14 @@ fft-plug --mode bars
 fft-plug --mode curve
 ```
 
-niri 会话启动：
+<!-- AI Fix - 2026-12-12 17:35 - 会话通过打包的用户服务启动，复用 RMS 与 OpenGL 配置 -->
+使用下面的 Arch 包安装后，niri 会话启动配置为：
 
 ```kdl
-spawn-at-startup "fft-plug"
+spawn-sh-at-startup "systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP && systemctl --user start fft.service"
 ```
+
+这条配置应替换直接启动 `fft-plug` 的旧配置。用户服务随图形会话退出而停止；它由 niri 启动，不需要 `systemctl enable`。
 
 程序只使用 Wayland layer-shell，不回退到 X11。如果桌面环境显式设置了 `GDK_BACKEND=x11`，请使用 `GDK_BACKEND=wayland fft-plug` 启动。
 
@@ -341,15 +344,32 @@ cargo test
 
 ### Arch Linux 打包
 
-仓库根目录提供 `PKGBUILD` 与 `make-source-tarball.sh`。二者都不修改系统，也不联网；生成的压缩包与源码 tarball 均被 `.gitignore` 忽略：
+仓库根目录提供 `PKGBUILD` 与 `make-source-tarball.sh`。生成源码包不修改系统；`makepkg` 会按需下载 Cargo 依赖。生成的压缩包与源码 tarball 均被 `.gitignore` 忽略：
 
 ```bash
 ./make-source-tarball.sh          # 从当前工作区生成 fft-plug-<version>.tar.gz
 makepkg -f                        # 生成 fft-plug-<version>-<rel>-x86_64.pkg.tar.zst
-sudo pacman -U fft-plug-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U fft-plug-0.1.0-2-x86_64.pkg.tar.zst
 ```
 
-包内包含 `/usr/bin/fft-plug`、许可证、README、验收记录以及 `niri-fft-plug.kdl` 配置样例。
+<!-- AI Fix - 2026-12-12 17:35 - 将低 CPU 服务配置纳入安装包并说明迁移边界 -->
+包内包含 `/usr/bin/fft-plug`、许可证、README、`niri-fft-plug.kdl` 配置样例，以及 `/usr/lib/systemd/user/fft.service`。
+服务固定使用 RMS、balanced 动态和 `GSK_RENDERER=gl`，不包含用户名、显示器名称或本机 EGL shim 路径。
+
+安装后，在 Wayland 图形会话的终端中首次启动：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+systemctl --user restart fft.service
+systemctl --user status fft.service
+```
+
+换到其他 Arch 系发行版机器后，可从 GitHub 克隆源码，安装上述构建依赖，再执行 `./make-source-tarball.sh && makepkg -si`。
+继续使用 niri 时，还需添加前面的会话启动配置。要求 Wayland compositor 支持 layer-shell，驱动支持 OpenGL 3.3；其他发行版需要自行处理依赖与打包，CPU 改善幅度取决于显卡、驱动和 GTK 版本。
+`~/.config/systemd/user/fft.service` 中的旧同名服务会覆盖包内服务；迁移时应先备份，再移走旧文件并重新执行 `daemon-reload`。
+
+不使用服务、直接运行程序时，同一配置的命令是 `GSK_RENDERER=gl fft-plug --aggregation rms --dynamics balanced`。
 `PKGBUILD` 使用 `options=(!lto)`：Cargo 自行处理 Rust 侧 LTO，而 makepkg 全局 `lto` 选项会把
 `-flto=auto` 追加到 `CFLAGS`/`LDFLAGS`，使 `cc` 编译的 libspa 静态 shim 变成 LTO 字节码，
 最终 rustc 链接（不传递 `LDFLAGS`）无法解析其符号。
@@ -435,7 +455,7 @@ MVP 稳定后再评估：
 - 多显示器独立 surface；
 - 指定 PipeWire sink；
 - 配置文件；
-- systemd user service 与发行版打包；
+- AUR 仓库发布与其他发行版打包；
 - MPRIS 封面与歌曲状态；
 - 其他 renderer。
 

@@ -454,7 +454,10 @@ MVP 完成前不实现：
 - 多 renderer 抽象；
 - X11 后端；
 - niri IPC 集成；
-- systemd user service 与发行版打包。
+- AUR 仓库发布与其他发行版打包。
+
+<!-- AI Fix - 2026-12-12 17:35 - 同步已实现的 Arch 本地包与用户服务 -->
+Arch 本地 `PKGBUILD` 和 `config/systemd/user/fft.service` 已实现；包内用户服务采用 RMS、balanced 与 GTK OpenGL 提交路径，由 niri 在导入 Wayland 会话环境后启动。通用服务不依赖本机 EGL shim。
 
 这些能力只有在真实需求出现后再进入架构。
 

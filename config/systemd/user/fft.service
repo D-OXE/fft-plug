@@ -1,0 +1,9 @@
+# AI Fix - 2026-12-12 17:35 - 提供不含本机路径的 RMS 与 OpenGL 用户服务
+[Unit]
+Description=fft-plug audio spectrum visualizer
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=GSK_RENDERER=gl
+ExecStart=/usr/bin/fft-plug --aggregation rms --dynamics balanced
