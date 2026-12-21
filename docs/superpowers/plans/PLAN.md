@@ -15,12 +15,15 @@ latest spectrum snapshot
     ↓
 GTK4 layer-shell + GtkGLArea
     ↓
-OpenGL Bars / Curve
+OpenGL Area / Bars / Curve
 ```
 
 计划的重点不是一次完成所有视觉效果，而是让每个阶段都能独立验证，并始终保持实时路径、资源生命周期和错误恢复可控。
 
 ## 当前落地状态
+
+<!-- Debug: 2026-12-12 19:43 - 新增默认面积模式 -->
+当前默认 `--mode area` 复用柱高并以单调三次插值绘制渐变填充和轮廓。保留 `bars` 和 `curve`。
 
 截至 2026-09-15，阶段 0–6 的主链路已经落地：Wayland layer-shell、GtkGLArea/OpenGL、纯 DSP、PipeWire 默认输出 monitor、固定容量有序 PCM FIFO、latest snapshot、Bars/Curve 以及 Silence Mode 均已接入，并通过工程质量检查和纯逻辑测试。本轮又完成了建议中的第一批修正：左右 anchor 协商全宽、默认高度 320 logical px、低频 `--debug` 诊断、FIFO overrun/discontinuity 处理、Sleeping 的最终淡出帧，以及动态观感/空闲唤醒优化。
 

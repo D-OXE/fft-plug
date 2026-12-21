@@ -29,7 +29,7 @@ PipeWire 默认输出 monitor
  GtkGLArea + OpenGL/GLSL
         │
         ▼
-  Bars / Curve renderer
+  Area / Bars / Curve renderer
 ```
 
 这里的“plug”表示桌面组件，不表示 niri 的进程内插件。
@@ -39,6 +39,7 @@ PipeWire 默认输出 monitor
 当前程序已经包含从 PipeWire 采集到 OpenGL 绘制的端到端路径。命令行提供显示模式和动态 profile 选择：
 
 ```bash
+cargo run -- --mode area
 cargo run -- --mode bars
 cargo run -- --mode curve
 cargo run -- --debug --mode bars
@@ -70,7 +71,7 @@ cargo run -- --mode bars --aggregation rms
 - 从实际协商结果读取采样率、声道数和格式，不硬编码 48 kHz / stereo；
 - 多声道混合为单声道，使用 Hann 窗和实数 FFT 生成频谱；
 - 将 FFT bin 聚合为视觉频段，并使用 dB 标尺和可选的 `soft` / `balanced` / `punchy` attack/release 平滑；默认是 `balanced`（25 ms / 150 ms）；
-- 提供 `bars` 与 `curve` 两种显示模式；
+- 默认使用 `area`，也可选择 `bars` 或 `curve`；
 <!-- AI Fix - 2026-11-16 10:43 - 记录 Renderer 自适应 snapshot 插值 -->
 - renderer 不再重复执行 45/220 ms 音乐动态，而是按实际 snapshot 到达间隔进行 8–50 ms 的自适应插值；
 - 使用 `wlr-layer-shell`，默认位于 `bottom` 层，不抢键盘焦点、不申请独占区域；
@@ -215,6 +216,11 @@ SLEEPING
 
 ## 显示模式
 
+<!-- Debug: 2026-12-12 19:43 - 默认填充频谱 -->
+### Area（默认）
+
+`fft-plug --mode area` 以柱顶中心为控制点，用单调三次 Hermite 插值绘制连续轮廓。轮廓下方填充彩虹渐变，向屏幕底部逐渐透明。保留柱状图的相邻频段平滑和 80% 屏幕高度上限。
+
 ### Bars
 
 经典频谱柱，作为首个端到端 renderer：
@@ -247,6 +253,7 @@ SLEEPING
 
 ```bash
 fft-plug
+fft-plug --mode area
 fft-plug --mode bars
 fft-plug --mode curve
 ```
@@ -311,7 +318,7 @@ src/
 ├── dsp/             # 混音、窗函数、FFT、频段、平滑
 ├── pipeline/        # SPSC PCM FIFO、latest snapshot、状态协调
 ├── shell/           # GTK application、layer-shell、GLArea 生命周期
-└── render/          # OpenGL 资源、几何、shader、Bars/Curve
+└── render/          # OpenGL 资源、几何、shader、Area/Bars/Curve
 ```
 
 ## 开发环境
@@ -417,7 +424,7 @@ GDK_BACKEND=x11 fft-plug     # 仅作对照：layer-shell 在 X11 下不可用�
 - PipeWire 默认输出 monitor 的运行时格式读取和自动恢复循环；
 - 4096 点 FFT、512 点 hop、Hann 窗、64 个有效频段、dB floor 和时间驱动的 dynamics profile 平滑；
 - `soft` / `balanced` / `punchy` profile、8–50 ms renderer 自适应视觉插值，以及活动期间 frame clock / 睡眠期间无 tick 的切换；
-- Bars / Curve 共用同一份 `SpectrumSnapshot`；
+- Area / Bars / Curve 共用同一份 `SpectrumSnapshot`；
 - 有序有界 PCM FIFO、overrun/discontinuity 计数与 analyzer reset、事件唤醒 DSP worker，以及 latest-only snapshot；
 - 左右 anchor 的全宽 layer-shell surface，默认高度为 320 logical px；
 - `--debug` 低频诊断输出，包含 `audio.sessions`、`audio.reconnects`、callback、PCM、DSP frame、`dsp.snapshot_age_ms`、activity、render frame、`render.frame_age_ms` 和实际 surface 尺寸，以及启动时一次的 `gl.vendor`/`gl.renderer`/`gl.version`；

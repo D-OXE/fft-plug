@@ -14,6 +14,8 @@ mod shell;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Mode {
+    // Debug: 2026-12-12 19:43 - 默认显示填充频谱
+    Area,
     Bars,
     Curve,
 }
@@ -58,7 +60,7 @@ impl From<DynamicsArg> for DynamicsProfile {
     about = "PipeWire default-output spectrum visualizer for niri"
 )]
 struct Cli {
-    #[arg(long, value_enum, default_value = "bars")]
+    #[arg(long, value_enum, default_value = "area")]
     mode: Mode,
 
     /// Choose the DSP attack/release response profile.
@@ -100,6 +102,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             };
         let mode = match cli.mode {
+            Mode::Area => render::RenderMode::Area,
             Mode::Bars => render::RenderMode::Bars,
             Mode::Curve => render::RenderMode::Curve,
         };

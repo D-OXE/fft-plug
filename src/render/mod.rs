@@ -22,6 +22,8 @@ const RAINBOW_DECAY_RATE: f32 = 0.35;
 const HIGHLIGHT_HEIGHT: f32 = 0.018;
 // AI Fix - 2026-12-01 13:43 - 限制满幅柱体高度为屏幕高度的 80%
 const BAR_MAX_HEIGHT_FRACTION: f32 = 0.8;
+// Debug: 2026-12-12 19:43 - 每对频段中心之间细分为 12 段
+const AREA_STEPS: usize = 12;
 const MAX_EXPECTED_BANDS: usize = 128;
 const VERTEX_SHADER: &str = "#version 330 core\nlayout(location = 0) in vec2 a_position;\nlayout(location = 1) in vec4 a_color;\nout vec4 v_color;\nvoid main() {\n    gl_Position = vec4(a_position, 0.0, 1.0);\n    v_color = a_color;\n}\n";
 const FRAGMENT_SHADER: &str = "#version 330 core\nin vec4 v_color;\nout vec4 color;\nvoid main() {\n    // Output premultiplied alpha so GtkGLArea content composites correctly over a transparent\n    // window: straight-alpha output from SRC_ALPHA blending would be squared here.\n    color = vec4(v_color.rgb * v_color.a, v_color.a);\n}\n";
@@ -49,6 +51,7 @@ fn gl_string(name: gl::types::GLenum) -> String {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum RenderMode {
+    Area,
     Bars,
     Curve,
 }
@@ -96,7 +99,9 @@ impl GlRenderer {
             vao: 0,
             vbo: 0,
             vertex_count: 0,
-            vertex_data: Vec::with_capacity((1 + 2 * MAX_EXPECTED_BANDS) * 6 * FLOATS_PER_VERTEX),
+            vertex_data: Vec::with_capacity(
+                (3 + AREA_STEPS * MAX_EXPECTED_BANDS) * 4 * FLOATS_PER_VERTEX,
+            ),
             displayed_levels: Vec::with_capacity(64),
             previous_levels: Vec::with_capacity(64),
             current_levels: Vec::with_capacity(64),
@@ -217,6 +222,7 @@ impl GlRenderer {
         self.vertex_data.clear();
         let lifecycle_alpha = self.lifecycle_alpha;
         match mode {
+            RenderMode::Area => self.build_area(lifecycle_alpha),
             RenderMode::Bars => self.build_bars(lifecycle_alpha),
             RenderMode::Curve => self.build_curve(lifecycle_alpha),
         }
@@ -239,12 +245,17 @@ impl GlRenderer {
                 self.vertex_data.as_ptr().cast(),
                 gl::STREAM_DRAW,
             );
-            let primitive = match mode {
-                RenderMode::Bars => gl::TRIANGLES,
-                RenderMode::Curve => gl::LINE_STRIP,
-            };
+            // Debug: 2026-12-12 19:43 - 填充与轮廓分开绘制，避免首尾相连
             if self.vertex_count > 0 {
-                gl::DrawArrays(primitive, 0, self.vertex_count);
+                match mode {
+                    RenderMode::Area => {
+                        let strip = self.vertex_count / 2;
+                        gl::DrawArrays(gl::TRIANGLE_STRIP, 0, strip);
+                        gl::DrawArrays(gl::TRIANGLE_STRIP, strip, strip);
+                    }
+                    RenderMode::Bars => gl::DrawArrays(gl::TRIANGLES, 0, self.vertex_count),
+                    RenderMode::Curve => gl::DrawArrays(gl::LINE_STRIP, 0, self.vertex_count),
+                }
             }
             gl::BindVertexArray(0);
             gl::UseProgram(0);
@@ -352,6 +363,74 @@ impl GlRenderer {
                 .all(|level| *level <= FADE_EPSILON)
     }
 
+    // Debug: 2026-12-12 19:43 - 面积图和柱状图共用柱顶高度
+    fn smoothed_level(&self, index: usize) -> f32 {
+        let levels = &self.displayed_levels;
+        let current = finite_level(levels[index]);
+        let previous = finite_level(levels[index.saturating_sub(1)]);
+        let next = finite_level(levels[(index + 1).min(levels.len() - 1)]);
+        (previous + 12.0 * current + next) / 14.0
+    }
+
+    fn area_column(&mut self, x: f32, level: f32, alpha: f32) {
+        let rgb = color::rainbow_rgb((x + 1.0) * 0.5, self.rainbow_phase);
+        let top = -1.0 + 2.0 * BAR_MAX_HEIGHT_FRACTION * finite_level(level);
+        self.push_vertex(x, -1.0, material_color(rgb, 0.72, 0.08 * alpha));
+        self.push_vertex(
+            x,
+            top,
+            material_color(rgb, 1.0, color::MATERIAL_ALPHA * alpha),
+        );
+    }
+
+    // Debug: 2026-12-12 19:43 - 单调 Hermite 插值，首尾半个频段延伸到屏幕边缘
+    fn build_area(&mut self, alpha: f32) {
+        let count = self.displayed_levels.len();
+        if count == 0 {
+            self.vertex_count = 0;
+            return;
+        }
+        let width = 2.0 / count as f32;
+        let mut left = self.smoothed_level(0);
+        let mut slope = 0.0;
+        self.area_column(-1.0, left, alpha);
+        self.area_column(-1.0 + 0.5 * width, left, alpha);
+        for i in 1..count {
+            let right = self.smoothed_level(i);
+            let delta = right - left;
+            let next = self.smoothed_level((i + 1).min(count - 1)) - right;
+            // 同向斜率取调和平均，局部极值处切线水平。
+            let end_slope = if delta * next > 0.0 {
+                2.0 * delta * next / (delta + next)
+            } else {
+                0.0
+            };
+            for step in 1..=AREA_STEPS {
+                let t = step as f32 / AREA_STEPS as f32;
+                let x = -1.0 + (i as f32 - 0.5 + t) * width;
+                let y = left
+                    + t * t * (3.0 - 2.0 * t) * delta
+                    + t * (1.0 - t) * ((1.0 - t) * slope - t * end_slope);
+                self.area_column(x, y.clamp(left.min(right), left.max(right)), alpha);
+            }
+            left = right;
+            slope = end_slope;
+        }
+        self.area_column(1.0, left, alpha);
+
+        // 复用填充上沿的坐标和颜色，轮廓向下延伸两个逻辑像素。
+        let thickness = 4.0 / self.logical_height.max(1) as f32;
+        let stride = FLOATS_PER_VERTEX;
+        for offset in (stride..self.vertex_data.len()).step_by(2 * stride) {
+            let v = &self.vertex_data[offset..offset + stride];
+            let (x, top) = (v[0], v[1]);
+            let highlight = [v[2], v[3], v[4], color::HIGHLIGHT_ALPHA * alpha];
+            self.push_vertex(x, (top - thickness).max(-1.0), highlight);
+            self.push_vertex(x, top, highlight);
+        }
+        self.vertex_count = (self.vertex_data.len() / stride) as i32;
+    }
+
     fn build_bars(&mut self, lifecycle_alpha: f32) {
         let count = self.displayed_levels.len();
         if count == 0 {
@@ -362,11 +441,7 @@ impl GlRenderer {
         let width = 2.0 / count as f32;
         let gap = (width * 0.18).min(0.025);
         for index in 0..self.displayed_levels.len() {
-            // AI Fix - 2026-12-02 10:48 - 仅对显示柱高进行相邻频段加权平滑
-            let current = finite_level(self.displayed_levels[index]);
-            let previous = finite_level(self.displayed_levels[index.saturating_sub(1)]);
-            let next = finite_level(self.displayed_levels[(index + 1).min(count - 1)]);
-            let level = (previous + 12.0 * current + next) / 14.0;
+            let level = self.smoothed_level(index);
             // AI Fix - 2026-12-01 11:05 - 每根柱子围绕自身中心收窄 5%
             let color_left = -1.0 + index as f32 * width + gap * 0.5;
             let color_right = -1.0 + (index + 1) as f32 * width - gap * 0.5;
@@ -704,6 +779,33 @@ mod tests {
         renderer.last_frame = Some(Instant::now());
         let age = renderer.stats().frame_age_ms.expect("age after a frame");
         assert!(age <= 1_000);
+    }
+
+    // Debug: 2026-12-12 19:43 - 检查峰谷、屏幕边界以及高光与填充的对齐
+    #[test]
+    fn area_follows_bar_peaks_without_overshoot() {
+        let mut renderer = renderer_with_levels(&[0.2, 1.0, 0.2]);
+        renderer.logical_height = 1080;
+        renderer.build_area(1.0);
+        let (fill, edge) = renderer
+            .vertex_data
+            .split_at(renderer.vertex_data.len() / 2);
+        let mut previous = -1.0;
+        for (pair, outline) in fill.chunks_exact(12).zip(edge.chunks_exact(12)) {
+            let (x, y) = (pair[6], pair[7]);
+            assert_eq!(pair[1], -1.0);
+            assert_eq!(&pair[6..8], &outline[6..8]);
+            assert!((-0.58858..=0.41715).contains(&y));
+            if x <= 0.0 {
+                assert!(y >= previous);
+            } else {
+                assert!(y <= previous);
+            }
+            previous = y;
+        }
+        assert_eq!(fill[0], -1.0);
+        assert_eq!(fill[fill.len() - 6], 1.0);
+        assert!((fill[fill.len() / 2 + 1] - 0.417_142_9).abs() < 0.00001);
     }
 
     // AI Fix - 2026-12-10 08:35 - 同步当前 1:12:1 平滑的几何预期
