@@ -6,4 +6,5 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 Environment=GSK_RENDERER=gl
-ExecStart=/usr/bin/fft-plug --aggregation rms --dynamics balanced
+# Debug: 2026-12-12 19:08 - 登录后固定使用填充式频谱
+ExecStart=/usr/bin/fft-plug --mode area --aggregation rms --dynamics balanced

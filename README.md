@@ -217,9 +217,16 @@ SLEEPING
 ## 显示模式
 
 <!-- Debug: 2026-12-12 19:43 - 默认填充频谱 -->
+<!-- Debug: 2026-12-12 19:17 - 更新面积图平滑与材质 -->
 ### Area（默认）
 
-`fft-plug --mode area` 以柱顶中心为控制点，用单调三次 Hermite 插值绘制连续轮廓。轮廓下方填充彩虹渐变，向屏幕底部逐渐透明。保留柱状图的相邻频段平滑和 80% 屏幕高度上限。
+`fft-plug --mode area` 对频段高度做 1:4:6:4:1 五点平滑，再用单调三次 Hermite 插值连接各频段中心。轮廓约两个逻辑像素宽，边缘抗锯齿。彩虹填充的 Alpha 从底部 3% 按相对高度的平方增加到顶部 55%，高度上限为屏幕的 80%。
+
+<!-- Debug: 2026-12-12 19:21 - 双层波浪和低频联动 -->
+面积图的后层以 140 ms 时间常数跟随主波，目标高度为主波的 90%，色相偏移 15°。轮廓内侧带柔和光晕。中心频率不高于 160 Hz 的频段峰值平滑驱动流光速度、饱和度与亮度，两层共用同一份 FFT 结果。
+
+<!-- Debug: 2026-12-12 19:43 - 下调面积图低频补偿 -->
+面积图按中心频率在对数轴上平滑插值视觉增益，20 Hz 和 150 Hz 处 +1.5 dB，60 Hz 处 +2.5 dB，300 Hz 至 2 kHz 保持原样，16 kHz 处 +12 dB。默认量程下，低于 −54 dB 不加增益，到 −42 dB 逐渐恢复全量补偿。2 至 16 kHz 之间，平滑后的高度逐步混入最多 55% 的未做空间平滑的高度。仅改变显示，不改变音频和 DSP 快照。
 
 ### Bars
 
@@ -356,12 +363,13 @@ cargo test
 ```bash
 ./make-source-tarball.sh          # 从当前工作区生成 fft-plug-<version>.tar.gz
 makepkg -f                        # 生成 fft-plug-<version>-<rel>-x86_64.pkg.tar.zst
-sudo pacman -U fft-plug-0.1.0-2-x86_64.pkg.tar.zst
+sudo pacman -U fft-plug-0.1.0-3-x86_64.pkg.tar.zst
 ```
 
 <!-- AI Fix - 2026-12-12 17:35 - 将低 CPU 服务配置纳入安装包并说明迁移边界 -->
 包内包含 `/usr/bin/fft-plug`、许可证、README、`niri-fft-plug.kdl` 配置样例，以及 `/usr/lib/systemd/user/fft.service`。
-服务固定使用 RMS、balanced 动态和 `GSK_RENDERER=gl`，不包含用户名、显示器名称或本机 EGL shim 路径。
+<!-- Debug: 2026-12-12 19:08 - 同步服务的面积图参数 -->
+服务固定使用 `--mode area`、RMS、balanced 动态和 `GSK_RENDERER=gl`，不包含用户名、显示器名称或本机 EGL shim 路径。
 
 安装后，在 Wayland 图形会话的终端中首次启动：
 
@@ -376,7 +384,7 @@ systemctl --user status fft.service
 继续使用 niri 时，还需添加前面的会话启动配置。要求 Wayland compositor 支持 layer-shell，驱动支持 OpenGL 3.3；其他发行版需要自行处理依赖与打包，CPU 改善幅度取决于显卡、驱动和 GTK 版本。
 `~/.config/systemd/user/fft.service` 中的旧同名服务会覆盖包内服务；迁移时应先备份，再移走旧文件并重新执行 `daemon-reload`。
 
-不使用服务、直接运行程序时，同一配置的命令是 `GSK_RENDERER=gl fft-plug --aggregation rms --dynamics balanced`。
+不使用服务、直接运行程序时，同一配置的命令是 `GSK_RENDERER=gl fft-plug --mode area --aggregation rms --dynamics balanced`。
 `PKGBUILD` 使用 `options=(!lto)`：Cargo 自行处理 Rust 侧 LTO，而 makepkg 全局 `lto` 选项会把
 `-flto=auto` 追加到 `CFLAGS`/`LDFLAGS`，使 `cc` 编译的 libspa 静态 shim 变成 LTO 字节码，
 最终 rustc 链接（不传递 `LDFLAGS`）无法解析其符号。

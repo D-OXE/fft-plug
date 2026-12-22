@@ -8,6 +8,7 @@ use clap::ValueEnum;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
+use fft_plug::dsp::DEFAULT_MIN_DB;
 use fft_plug::pipeline::{ActivityState, Pipeline};
 
 mod color;
@@ -25,8 +26,73 @@ const BAR_MAX_HEIGHT_FRACTION: f32 = 0.8;
 // Debug: 2026-12-12 19:43 - 每对频段中心之间细分为 12 段
 const AREA_STEPS: usize = 12;
 const MAX_EXPECTED_BANDS: usize = 128;
+// Debug: 2026-12-12 19:40 - 仅用于面积图的频率与视觉增益（Hz, dB）
+const AREA_EQ: &[(f32, f32)] = &[
+    // Debug: 2026-12-12 19:43 - 低音和低中音视觉补偿减半，300 Hz 处归零
+    (20.0, 1.5),
+    (60.0, 2.5),
+    (150.0, 1.5),
+    (300.0, 0.0),
+    (2000.0, 0.0),
+    (4000.0, 4.0),
+    (8000.0, 8.0),
+    (12000.0, 10.0),
+    (16000.0, 12.0),
+    (20000.0, 10.0),
+];
+
+fn smooth_fraction(t: f32) -> f32 {
+    let t = finite_level(t);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn area_response(hz: f32, level: f32) -> (f32, f32) {
+    let level = finite_level(level);
+    if !hz.is_finite() || hz <= 0.0 {
+        return (level, 0.0);
+    }
+    let i = AREA_EQ
+        .partition_point(|&(f, _)| f < hz)
+        .clamp(1, AREA_EQ.len() - 1);
+    let (lo, a) = AREA_EQ[i - 1];
+    let (hi, b) = AREA_EQ[i];
+    let gain = a + (b - a) * smooth_fraction((hz / lo).log2() / (hi / lo).log2());
+    // -54 dB 以下不补偿，-42 dB 以上全量补偿。
+    let gate = smooth_fraction((level - 0.1) / 0.2);
+    let boosted = finite_level(level + gain * gate / -DEFAULT_MIN_DB);
+    // 2–16 kHz 逐渐增加原始峰值占比，保留部分五点平滑。
+    let detail = 0.55 * smooth_fraction((hz / 2000.0).log2() / 3.0);
+    (boosted, detail)
+}
+
 const VERTEX_SHADER: &str = "#version 330 core\nlayout(location = 0) in vec2 a_position;\nlayout(location = 1) in vec4 a_color;\nout vec4 v_color;\nvoid main() {\n    gl_Position = vec4(a_position, 0.0, 1.0);\n    v_color = a_color;\n}\n";
-const FRAGMENT_SHADER: &str = "#version 330 core\nin vec4 v_color;\nout vec4 color;\nvoid main() {\n    // Output premultiplied alpha so GtkGLArea content composites correctly over a transparent\n    // window: straight-alpha output from SRC_ALPHA blending would be squared here.\n    color = vec4(v_color.rgb * v_color.a, v_color.a);\n}\n";
+// Debug: 2026-12-12 19:17 - 按物理像素计算轮廓法向距离，合并渐变与抗锯齿高光
+const FRAGMENT_SHADER: &str = r#"#version 330 core
+in vec4 v_color;
+out vec4 color;
+// Debug: 2026-12-12 19:21 - 内侧光晕随低频轻微增强
+uniform vec4 area; // viewport height, logical pixel scale, lifecycle alpha, bass pulse
+void main() {
+    if (area.x == 0.0) {
+        color = vec4(v_color.rgb * v_color.a, v_color.a);
+        return;
+    }
+    // Both vertices of a column carry its normalized height in the alpha slot.
+    float top = v_color.a * area.x;
+    float dy = top - gl_FragCoord.y;
+    float distanceIn = dy / length(vec2(dFdx(top), 1.0));
+    float coverage = smoothstep(-0.5, 0.5, distanceIn);
+    float rim = 1.0 - smoothstep(2.0 * area.y - 0.5, 2.0 * area.y + 0.5, distanceIn);
+    float t = clamp(gl_FragCoord.y / max(top, 0.5), 0.0, 1.0);
+    float opacity = mix(0.03 + 0.52 * t * t, 0.84, rim);
+    vec3 rgb = mix(v_color.rgb * mix(0.72, 1.0, t), mix(v_color.rgb, vec3(1.0), 0.22), rim);
+    float glow = 1.0 - smoothstep(0.0, 14.0 * area.y, distanceIn);
+    rgb = mix(rgb, vec3(1.0), glow * 0.12 + area.w * 0.06);
+    opacity += (1.0 - opacity) * glow * (0.18 + 0.08 * area.w);
+    float a = opacity * coverage * area.z;
+    color = vec4(rgb * a, a);
+}
+"#;
 
 /// GL 后端标识，用于区分驱动层与 GTK/EGL 层问题。
 #[derive(Clone, Debug, Default)]
@@ -69,11 +135,17 @@ pub struct RenderStats {
 
 pub struct GlRenderer {
     program: u32,
+    area_uniform: i32,
     vao: u32,
     vbo: u32,
     vertex_count: i32,
     vertex_data: Vec<f32>,
     displayed_levels: Vec<f32>,
+    // Debug: 2026-12-12 19:21 - 仅保留一帧后层高度和低频包络
+    trail_levels: Vec<f32>,
+    area_detail: Vec<f32>,
+    bass_bands: usize,
+    bass_pulse: f32,
     previous_levels: Vec<f32>,
     current_levels: Vec<f32>,
     snapshot_age: f32,
@@ -96,6 +168,7 @@ impl GlRenderer {
     pub fn new() -> Self {
         Self {
             program: 0,
+            area_uniform: -1,
             vao: 0,
             vbo: 0,
             vertex_count: 0,
@@ -103,6 +176,10 @@ impl GlRenderer {
                 (3 + AREA_STEPS * MAX_EXPECTED_BANDS) * 4 * FLOATS_PER_VERTEX,
             ),
             displayed_levels: Vec::with_capacity(64),
+            trail_levels: Vec::with_capacity(64),
+            area_detail: Vec::with_capacity(64),
+            bass_bands: 0,
+            bass_pulse: 0.0,
             previous_levels: Vec::with_capacity(64),
             current_levels: Vec::with_capacity(64),
             snapshot_age: 0.0,
@@ -139,6 +216,7 @@ impl GlRenderer {
         // SAFETY: GTK has made the GLArea context current and the generated handles are owned by
         // this renderer until unrealize. All pointers reference the local scalar values required by GL.
         unsafe {
+            self.area_uniform = gl::GetUniformLocation(program, c"area".as_ptr());
             gl::GenVertexArrays(1, &mut vao);
             gl::GenBuffers(1, &mut vbo);
             gl::BindVertexArray(vao);
@@ -207,7 +285,7 @@ impl GlRenderer {
             .unwrap_or(Duration::from_millis(16))
             .min(Duration::from_millis(100));
         let activity = pipeline.activity_state();
-        self.update_target(pipeline, now);
+        self.update_target(pipeline, now, mode);
         self.advance_levels(elapsed.as_secs_f32(), activity);
 
         self.logical_width = area.width();
@@ -222,7 +300,11 @@ impl GlRenderer {
         self.vertex_data.clear();
         let lifecycle_alpha = self.lifecycle_alpha;
         match mode {
-            RenderMode::Area => self.build_area(lifecycle_alpha),
+            RenderMode::Area => {
+                self.advance_area(elapsed.as_secs_f32(), activity);
+                self.build_area(true);
+                self.build_area(false);
+            }
             RenderMode::Bars => self.build_bars(lifecycle_alpha),
             RenderMode::Curve => self.build_curve(lifecycle_alpha),
         }
@@ -245,16 +327,31 @@ impl GlRenderer {
                 self.vertex_data.as_ptr().cast(),
                 gl::STREAM_DRAW,
             );
-            // Debug: 2026-12-12 19:43 - 填充与轮廓分开绘制，避免首尾相连
+            // Debug: 2026-12-12 19:21 - 同一缓冲区内先画淡色后层，再覆盖主波
             if self.vertex_count > 0 {
                 match mode {
                     RenderMode::Area => {
                         let strip = self.vertex_count / 2;
-                        gl::DrawArrays(gl::TRIANGLE_STRIP, 0, strip);
-                        gl::DrawArrays(gl::TRIANGLE_STRIP, strip, strip);
+                        for (start, opacity) in [(0, 0.36), (strip, 1.0)] {
+                            gl::Uniform4f(
+                                self.area_uniform,
+                                height as f32,
+                                self.scale_factor as f32,
+                                lifecycle_alpha * opacity,
+                                self.bass_pulse,
+                            );
+                            gl::DrawArrays(gl::TRIANGLE_STRIP, start, strip);
+                        }
                     }
-                    RenderMode::Bars => gl::DrawArrays(gl::TRIANGLES, 0, self.vertex_count),
-                    RenderMode::Curve => gl::DrawArrays(gl::LINE_STRIP, 0, self.vertex_count),
+                    RenderMode::Bars | RenderMode::Curve => {
+                        gl::Uniform4f(self.area_uniform, 0.0, 0.0, 0.0, 0.0);
+                        let primitive = if matches!(mode, RenderMode::Bars) {
+                            gl::TRIANGLES
+                        } else {
+                            gl::LINE_STRIP
+                        };
+                        gl::DrawArrays(primitive, 0, self.vertex_count);
+                    }
                 }
             }
             gl::BindVertexArray(0);
@@ -276,7 +373,7 @@ impl GlRenderer {
         }
     }
 
-    fn update_target(&mut self, pipeline: &Pipeline, now: Instant) {
+    fn update_target(&mut self, pipeline: &Pipeline, now: Instant, mode: RenderMode) {
         let Some(snapshot) = pipeline.latest_snapshot() else {
             return;
         };
@@ -285,16 +382,24 @@ impl GlRenderer {
         }
         self.last_snapshot = snapshot.frame_index;
         self.note_snapshot_arrival(now);
+        self.bass_bands = snapshot
+            .bands
+            .partition_point(|band| band.center_hz <= 160.0);
         self.displayed_levels.resize(snapshot.bands.len(), 0.0);
         self.previous_levels.resize(snapshot.bands.len(), 0.0);
         self.previous_levels.copy_from_slice(&self.displayed_levels);
         self.current_levels.clear();
-        self.current_levels.extend(
-            snapshot
-                .bands
-                .iter()
-                .map(|band| finite_level(band.normalized_level)),
-        );
+        // Debug: 2026-12-12 19:40 - 每份快照只计算一次，两层共用显示补偿
+        self.area_detail.clear();
+        for band in &snapshot.bands {
+            let mut level = finite_level(band.normalized_level);
+            if matches!(mode, RenderMode::Area) {
+                let (boosted, detail) = area_response(band.center_hz, level);
+                level = boosted;
+                self.area_detail.push(detail);
+            }
+            self.current_levels.push(level);
+        }
         self.snapshot_age = 0.0;
     }
 
@@ -363,7 +468,7 @@ impl GlRenderer {
                 .all(|level| *level <= FADE_EPSILON)
     }
 
-    // Debug: 2026-12-12 19:43 - 面积图和柱状图共用柱顶高度
+    // Debug: 2026-12-12 19:17 - 柱状图保留原有三点平滑
     fn smoothed_level(&self, index: usize) -> f32 {
         let levels = &self.displayed_levels;
         let current = finite_level(levels[index]);
@@ -372,33 +477,101 @@ impl GlRenderer {
         (previous + 12.0 * current + next) / 14.0
     }
 
-    fn area_column(&mut self, x: f32, level: f32, alpha: f32) {
-        let rgb = color::rainbow_rgb((x + 1.0) * 0.5, self.rainbow_phase);
-        let top = -1.0 + 2.0 * BAR_MAX_HEIGHT_FRACTION * finite_level(level);
-        self.push_vertex(x, -1.0, material_color(rgb, 0.72, 0.08 * alpha));
-        self.push_vertex(
-            x,
-            top,
-            material_color(rgb, 1.0, color::MATERIAL_ALPHA * alpha),
-        );
+    // Debug: 2026-12-12 19:21 - 独立于帧率的拖尾与低频响应，不改变主波高度
+    fn advance_area(&mut self, dt: f32, activity: ActivityState) {
+        if self.trail_levels.len() != self.displayed_levels.len() {
+            self.trail_levels.clear();
+            self.trail_levels.resize(self.displayed_levels.len(), 0.0);
+            self.bass_pulse = 0.0;
+        }
+        if activity == ActivityState::Sleeping && self.fade_is_complete() {
+            self.trail_levels.fill(0.0);
+            self.bass_pulse = 0.0;
+            return;
+        }
+        let follow = response_alpha(dt, 0.14);
+        for (trail, level) in self.trail_levels.iter_mut().zip(&self.displayed_levels) {
+            *trail += (0.9 * finite_level(*level) - *trail) * follow;
+        }
+        let bass = self
+            .displayed_levels
+            .iter()
+            .take(self.bass_bands)
+            .copied()
+            .map(finite_level)
+            .fold(0.0_f32, f32::max);
+        let target = if activity == ActivityState::Active {
+            ((bass - 0.25) / 0.55).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let time = if target > self.bass_pulse {
+            0.045
+        } else {
+            0.22
+        };
+        self.bass_pulse += (target - self.bass_pulse) * response_alpha(dt, time);
+        if activity == ActivityState::Active {
+            self.rainbow_phase = color::advance_phase(
+                self.rainbow_phase,
+                dt * 0.35 * self.bass_pulse,
+                color::RAINBOW_CYCLE_SECONDS,
+            );
+        }
     }
 
-    // Debug: 2026-12-12 19:43 - 单调 Hermite 插值，首尾半个频段延伸到屏幕边缘
-    fn build_area(&mut self, alpha: f32) {
+    // Debug: 2026-12-12 19:17 - 五点二项式平滑，边缘复制首尾频段
+    fn area_level(levels: &[f32], i: usize) -> f32 {
+        let at = |j: usize| finite_level(levels[j.min(levels.len() - 1)]);
+        (at(i.saturating_sub(2))
+            + 4.0 * at(i.saturating_sub(1))
+            + 6.0 * at(i)
+            + 4.0 * at(i + 1)
+            + at(i + 2))
+            / 16.0
+    }
+
+    fn area_column(&mut self, x: f32, level: f32, phase: f32) {
+        let rgb = color::hue_to_rgb(
+            color::hue_at((x + 1.0) * 0.5, phase),
+            color::RAINBOW_SATURATION + 0.09 * self.bass_pulse,
+            color::RAINBOW_LIGHTNESS,
+        );
+        let height = BAR_MAX_HEIGHT_FRACTION * finite_level(level);
+        let data = [rgb[0], rgb[1], rgb[2], height];
+        self.push_vertex(x, -1.0, data);
+        self.push_vertex(x, -1.0 + 2.0 * height, data);
+    }
+
+    // 单调 Hermite 插值，首尾半个频段延伸到屏幕边缘
+    fn build_area(&mut self, trail: bool) {
+        let start = self.vertex_data.len();
+        let phase = self.rainbow_phase + if trail { 15.0 / 360.0 } else { 0.0 };
+        // Debug: 2026-12-12 19:40 - 高频保留窄峰，低频和中频沿用五点平滑
+        let level = |r: &Self, i: usize| {
+            let levels = if trail {
+                &r.trail_levels
+            } else {
+                &r.displayed_levels
+            };
+            let smooth = Self::area_level(levels, i);
+            let detail = r.area_detail.get(i).copied().unwrap_or_default();
+            smooth + (finite_level(levels[i]) - smooth) * detail
+        };
         let count = self.displayed_levels.len();
         if count == 0 {
             self.vertex_count = 0;
             return;
         }
         let width = 2.0 / count as f32;
-        let mut left = self.smoothed_level(0);
+        let mut left = level(self, 0);
         let mut slope = 0.0;
-        self.area_column(-1.0, left, alpha);
-        self.area_column(-1.0 + 0.5 * width, left, alpha);
+        self.area_column(-1.0, left, phase);
+        self.area_column(-1.0 + 0.5 * width, left, phase);
         for i in 1..count {
-            let right = self.smoothed_level(i);
+            let right = level(self, i);
             let delta = right - left;
-            let next = self.smoothed_level((i + 1).min(count - 1)) - right;
+            let next = level(self, (i + 1).min(count - 1)) - right;
             // 同向斜率取调和平均，局部极值处切线水平。
             let end_slope = if delta * next > 0.0 {
                 2.0 * delta * next / (delta + next)
@@ -411,22 +584,26 @@ impl GlRenderer {
                 let y = left
                     + t * t * (3.0 - 2.0 * t) * delta
                     + t * (1.0 - t) * ((1.0 - t) * slope - t * end_slope);
-                self.area_column(x, y.clamp(left.min(right), left.max(right)), alpha);
+                self.area_column(x, y.clamp(left.min(right), left.max(right)), phase);
             }
             left = right;
             slope = end_slope;
         }
-        self.area_column(1.0, left, alpha);
+        self.area_column(1.0, left, phase);
 
-        // 复用填充上沿的坐标和颜色，轮廓向下延伸两个逻辑像素。
-        let thickness = 4.0 / self.logical_height.max(1) as f32;
+        // Debug: 2026-12-12 19:17 - 为外侧半像素覆盖留空间，陡坡按屏幕斜率扩展
         let stride = FLOATS_PER_VERTEX;
-        for offset in (stride..self.vertex_data.len()).step_by(2 * stride) {
-            let v = &self.vertex_data[offset..offset + stride];
-            let (x, top) = (v[0], v[1]);
-            let highlight = [v[2], v[3], v[4], color::HIGHLIGHT_ALPHA * alpha];
-            self.push_vertex(x, (top - thickness).max(-1.0), highlight);
-            self.push_vertex(x, top, highlight);
+        let w = (self.logical_width * self.scale_factor).max(1) as f32;
+        let h = (self.logical_height * self.scale_factor).max(1) as f32;
+        for i in (start + stride..self.vertex_data.len() - 2 * stride).step_by(2 * stride) {
+            let j = i + 2 * stride;
+            let dx = (self.vertex_data[j] - self.vertex_data[i]) * w;
+            let dy = self.vertex_data[j + 5] - self.vertex_data[i + 5];
+            let pad = 1.0 / h + 2.0 * dy.abs() / dx.max(f32::EPSILON);
+            for k in [i, j] {
+                let top = -1.0 + 2.0 * self.vertex_data[k + 5];
+                self.vertex_data[k + 1] = self.vertex_data[k + 1].max((top + pad).min(1.0));
+            }
         }
         self.vertex_count = (self.vertex_data.len() / stride) as i32;
     }
@@ -781,31 +958,98 @@ mod tests {
         assert!(age <= 1_000);
     }
 
-    // Debug: 2026-12-12 19:43 - 检查峰谷、屏幕边界以及高光与填充的对齐
+    // Debug: 2026-12-12 19:40 - 验证安静频段、中频基准与高频窄峰
     #[test]
-    fn area_follows_bar_peaks_without_overshoot() {
+    fn area_eq_preserves_silence_and_midrange_and_limits_peaks() {
+        for &(hz, _) in AREA_EQ {
+            assert_eq!(area_response(hz, 0.0).0, 0.0);
+            assert_eq!(area_response(hz, 0.08).0, 0.08);
+            assert_eq!(area_response(hz, 1.0).0, 1.0);
+        }
+        assert_eq!(area_response(1000.0, 0.5), (0.5, 0.0));
+        // Debug: 2026-12-12 19:43 - 校验低频峰值补偿为 2.5 dB
+        assert!((area_response(60.0, 0.5).0 - 0.541_666_7).abs() < 1e-5);
+        let (high, detail) = area_response(16000.0, 0.5);
+        assert!((high - 0.7).abs() < 1e-5);
+        let mut r = renderer_with_levels(&[0.0, 0.0, high, 0.0, 0.0]);
+        r.area_detail = vec![detail; 5];
+        r.build_area(false);
+        let peak = r
+            .vertex_data
+            .chunks_exact(FLOATS_PER_VERTEX)
+            .map(|v| v[5])
+            .fold(0.0_f32, f32::max);
+        assert!((0.39..0.42).contains(&peak));
+    }
+
+    // Debug: 2026-12-12 19:21 - 检查拖尾跨帧率一致性、低频隔离、休眠和绘制范围
+    #[test]
+    fn area_trail_tracks_time_and_clears_after_fade() {
+        let mut slow = renderer_with_levels(&[0.0, 1.0]);
+        let mut fast = renderer_with_levels(&[0.0, 1.0]);
+        for (r, fps) in [(&mut slow, 60), (&mut fast, 160)] {
+            r.bass_bands = 1;
+            for _ in 0..fps / 10 {
+                r.advance_area(1.0 / fps as f32, ActivityState::Active);
+            }
+            assert_eq!(r.bass_pulse, 0.0);
+            assert!((0.45..0.47).contains(&r.trail_levels[1]));
+        }
+        assert!((slow.trail_levels[1] - fast.trail_levels[1]).abs() < 1e-5);
+        slow.displayed_levels = vec![1.0, 0.0];
+        slow.advance_area(0.01, ActivityState::Active);
+        assert!(slow.bass_pulse > 0.0 && slow.trail_levels[1] > 0.0);
+        slow.build_area(true);
+        let trail = slow.vertex_data.clone();
+        slow.build_area(false);
+        assert_eq!(slow.vertex_data.len(), 2 * trail.len());
+        assert_eq!(&slow.vertex_data[..trail.len()], trail.as_slice());
+        slow.displayed_levels.fill(0.0);
+        slow.advance_area(0.01, ActivityState::Sleeping);
+        assert_eq!(slow.trail_levels, [0.0, 0.0]);
+        assert_eq!(slow.bass_pulse, 0.0);
+    }
+
+    // Debug: 2026-12-12 19:17 - 检查平滑、无过冲、边缘和抗锯齿覆盖
+    #[test]
+    fn area_preserves_flat_bands_and_smooths_an_isolated_peak() {
+        let flat = renderer_with_levels(&[0.5; 5]);
+        for i in 0..5 {
+            assert_eq!(GlRenderer::area_level(&flat.displayed_levels, i), 0.5);
+        }
+        let peak = renderer_with_levels(&[0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|i| GlRenderer::area_level(&peak.displayed_levels, i)),
+            [0.0625, 0.25, 0.375, 0.25, 0.0625]
+        );
+    }
+
+    #[test]
+    fn area_strip_covers_smoothed_curve_without_overshoot() {
         let mut renderer = renderer_with_levels(&[0.2, 1.0, 0.2]);
         renderer.logical_height = 1080;
-        renderer.build_area(1.0);
-        let (fill, edge) = renderer
-            .vertex_data
-            .split_at(renderer.vertex_data.len() / 2);
-        let mut previous = -1.0;
-        for (pair, outline) in fill.chunks_exact(12).zip(edge.chunks_exact(12)) {
-            let (x, y) = (pair[6], pair[7]);
+        renderer.logical_width = 1920;
+        renderer.scale_factor = 2;
+        renderer.build_area(false);
+        let mut previous = 0.0;
+        let mut peak = 0.0_f32;
+        for pair in renderer.vertex_data.chunks_exact(2 * FLOATS_PER_VERTEX) {
+            let (x, y) = (pair[6], pair[11]);
             assert_eq!(pair[1], -1.0);
-            assert_eq!(&pair[6..8], &outline[6..8]);
-            assert!((-0.58858..=0.41715).contains(&y));
+            assert_eq!(pair[5], y);
+            assert!(pair[7] > 2.0 * y - 1.0);
+            assert!((0.31999..=0.40001).contains(&y));
             if x <= 0.0 {
                 assert!(y >= previous);
             } else {
                 assert!(y <= previous);
             }
+            peak = peak.max(y);
             previous = y;
         }
-        assert_eq!(fill[0], -1.0);
-        assert_eq!(fill[fill.len() - 6], 1.0);
-        assert!((fill[fill.len() / 2 + 1] - 0.417_142_9).abs() < 0.00001);
+        assert!((peak - 0.4).abs() < 0.00001);
+        assert_eq!(renderer.vertex_data[0], -1.0);
+        assert_eq!(renderer.vertex_data[renderer.vertex_data.len() - 6], 1.0);
     }
 
     // AI Fix - 2026-12-10 08:35 - 同步当前 1:12:1 平滑的几何预期
