@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -23,6 +22,98 @@ pub enum BandAggregation {
     #[default]
     Max,
     Rms,
+    // Debug: 2026-12-25 16:51 - 按物理带宽部分补偿宽频带
+    Energy,
+}
+
+// Debug: 2026-12-25 16:51 - 将实验选项与原有物理窗长和动态配置分开
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AnalysisOptions {
+    pub aggregation: BandAggregation,
+    pub zero_pad: bool,
+    pub agc: bool,
+    pub tilt_db_per_octave: f32,
+}
+
+// Debug: 2026-12-25 16:54 - worker 启动前拒绝无效选项
+impl AnalysisOptions {
+    pub(crate) fn transform_size(self, window_size: usize) -> Result<usize, DspError> {
+        if !(0.0..=4.5).contains(&self.tilt_db_per_octave) {
+            return Err(DspError::InvalidConfig(
+                "tilt must be in 0..=4.5 dB/oct".into(),
+            ));
+        }
+        window_size
+            .checked_mul(if self.zero_pad { 2 } else { 1 })
+            .ok_or_else(|| DspError::InvalidConfig("FFT size overflow".into()))
+    }
+}
+
+// Debug: 2026-12-25 16:51 - 在 worker 静音判定与 FFT 之前共用一次 5 Hz 高通
+#[derive(Default)]
+pub(crate) struct DcBlocker {
+    previous_input: f32,
+    previous_output: f32,
+    pole: f32,
+}
+
+impl DcBlocker {
+    pub(crate) fn new(rate: u32) -> Self {
+        Self {
+            pole: (-std::f32::consts::TAU * 5.0 / rate as f32).exp(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn filter(&mut self, input: &[f32], output: &mut [f32]) -> f32 {
+        let mut peak = 0.0_f32;
+        for (&sample, dest) in input.iter().zip(output) {
+            let x = finite_or(sample, 0.0);
+            let y = (x - self.previous_input) + self.pole * self.previous_output;
+            self.previous_input = x;
+            self.previous_output = if y.is_normal() { y } else { 0.0 };
+            *dest = self.previous_output;
+            peak = peak.max(dest.abs());
+        }
+        peak
+    }
+}
+
+// Debug: 2026-12-25 16:51 - 原始对数谱的正差分与短保持包络，允许 UI 跳过快照
+#[derive(Default)]
+struct Onset {
+    previous: Vec<f32>,
+    average: f32,
+    hold: f32,
+    pulse: f32,
+}
+
+impl Onset {
+    fn advance(&mut self, levels: &[f32], dt: f32) {
+        const FLOOR: f32 = -52.0;
+        debug_assert_eq!(self.previous.len(), levels.len());
+        let mut sum = 0.0;
+        let mut active = false;
+        for (prev, &level) in self.previous.iter_mut().zip(levels) {
+            let db = level.max(FLOOR);
+            active |= db > FLOOR;
+            sum += (db - *prev).max(0.0);
+            *prev = db;
+        }
+        let flux = sum / levels.len().max(1) as f32;
+        let target = ((flux - 1.5 * self.average - 0.02) / 1.5).clamp(0.0, 1.0);
+        self.average += (flux - self.average) * (1.0 - (-dt / 0.25).exp());
+        if !active {
+            self.pulse = 0.0;
+            self.hold = 0.0;
+        } else if target >= self.pulse {
+            self.pulse = target;
+            self.hold = 0.03;
+        } else {
+            self.pulse *= (-(dt - self.hold).max(0.0) / 0.14).exp();
+            self.hold = (self.hold - dt).max(0.0);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -118,6 +209,8 @@ pub struct FrequencyBand {
 pub struct SpectrumSnapshot {
     pub sample_rate: u32,
     pub frame_index: u64,
+    // Debug: 2026-12-25 16:51 - 传递 AGC 之前的瞬态包络
+    pub onset_flux: f32,
     pub bands: Vec<FrequencyBand>,
 }
 
@@ -214,14 +307,19 @@ pub fn mix_interleaved_to_mono(
 
 pub struct Analyzer {
     config: DspConfig,
-    aggregation: BandAggregation,
+    // Debug: 2026-12-25 16:51 - 预分配 FFT 工作区与频段校正系数
+    options: AnalysisOptions,
+    scratch: Vec<Complex<f32>>,
+    band_scale: Vec<(f64, f32)>,
+    onset: Onset,
+    reference_db: f32,
     sample_rate: u32,
     fft: Arc<dyn RealToComplex<f32>>,
     fft_input: Vec<f32>,
     fft_output: Vec<Complex<f32>>,
     window: Vec<f32>,
     window_gain: f32,
-    samples: VecDeque<f32>,
+    samples: Vec<f32>,
     band_ranges: Vec<BandRange>,
     raw_band_levels: Vec<f32>,
     smoothers: Vec<AttackRelease>,
@@ -239,10 +337,28 @@ impl Analyzer {
         config: DspConfig,
         aggregation: BandAggregation,
     ) -> Result<Self, DspError> {
-        validate_config(sample_rate, &config)?;
+        Self::with_options(
+            sample_rate,
+            config,
+            AnalysisOptions {
+                aggregation,
+                ..Default::default()
+            },
+        )
+    }
 
+    // Debug: 2026-12-25 16:51 - 补零仅增加变换点数，Hann 窗增益和 hop 保持原样
+    pub fn with_options(
+        sample_rate: u32,
+        config: DspConfig,
+        options: AnalysisOptions,
+    ) -> Result<Self, DspError> {
+        validate_config(sample_rate, &config)?;
+        let fft_size = options.transform_size(config.fft_size)?;
+        let padding = fft_size / config.fft_size;
         let mut planner = RealFftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(config.fft_size);
+        let fft = planner.plan_fft_forward(fft_size);
+        let scratch = fft.make_scratch_vec();
         let fft_input = fft.make_input_vec();
         let fft_output = fft.make_output_vec();
 
@@ -256,20 +372,42 @@ impl Analyzer {
 
         let band_ranges = build_band_ranges(
             sample_rate,
-            config.fft_size,
+            fft_size,
             config.min_frequency,
             config.max_frequency,
             config.band_count,
         );
+        // Debug: 2026-12-25 16:51 - 以未补零的等效 bin 数计算能量补偿，避免重复计算插值点
+        let band_scale = band_ranges
+            .iter()
+            .map(|range| {
+                let n = range.bin_count() as f64;
+                let weight = match options.aggregation {
+                    BandAggregation::Max => 1.0,
+                    BandAggregation::Rms => 1.0 / n,
+                    BandAggregation::Energy => (n / padding as f64).max(1.0).sqrt() / n,
+                };
+                let tilt = (options.tilt_db_per_octave * (range.center_hz / 1000.0).log2())
+                    .clamp(-3.0, 6.0);
+                (weight, tilt)
+            })
+            .collect();
         let smoothers = (0..band_ranges.len())
             .map(|_| AttackRelease::new(config.attack_seconds, config.release_seconds))
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self {
             raw_band_levels: vec![config.min_db; band_ranges.len()],
-            samples: VecDeque::with_capacity(config.fft_size),
+            samples: Vec::with_capacity(config.fft_size),
             config,
-            aggregation,
+            options,
+            scratch,
+            band_scale,
+            onset: Onset {
+                previous: vec![-52.0; band_ranges.len()],
+                ..Default::default()
+            },
+            reference_db: 0.0,
             sample_rate,
             fft,
             fft_input,
@@ -296,6 +434,12 @@ impl Analyzer {
 
     /// Discard samples and smoothing state after a discontinuity in the PCM stream.
     pub fn reset(&mut self) {
+        // Debug: 2026-12-25 16:51 - 流中断时清空通量历史与增益
+        self.onset.previous.fill(-52.0);
+        self.onset.average = 0.0;
+        self.onset.hold = 0.0;
+        self.onset.pulse = 0.0;
+        self.reference_db = 0.0;
         self.samples.clear();
         self.raw_band_levels.fill(self.config.min_db);
         for smoother in &mut self.smoothers {
@@ -303,99 +447,112 @@ impl Analyzer {
         }
     }
 
-    pub fn process(&mut self, mono_samples: &[f32]) -> Result<Option<SpectrumSnapshot>, DspError> {
-        let mut latest = None;
-
-        for sample in mono_samples {
+    // Debug: 2026-12-25 16:51 - 连续滑窗，仅为本次调用的最后一帧构造不可变快照
+    pub fn process(
+        &mut self,
+        mut mono_samples: &[f32],
+    ) -> Result<Option<SpectrumSnapshot>, DspError> {
+        let mut complete = false;
+        while !mono_samples.is_empty() {
+            let take = mono_samples
+                .len()
+                .min(self.config.fft_size - self.samples.len());
             self.samples
-                .push_back(if sample.is_finite() { *sample } else { 0.0 });
-
+                .extend(mono_samples[..take].iter().map(|&x| finite_or(x, 0.0)));
+            mono_samples = &mono_samples[take..];
             if self.samples.len() == self.config.fft_size {
-                latest = Some(self.analyze_window()?);
-                for _ in 0..self.config.hop_size {
-                    let _ = self.samples.pop_front();
-                }
+                self.analyze_window()?;
+                self.samples.copy_within(self.config.hop_size.., 0);
+                self.samples
+                    .truncate(self.config.fft_size - self.config.hop_size);
+                complete = true;
             }
         }
-
-        Ok(latest)
+        Ok(complete.then(|| SpectrumSnapshot {
+            sample_rate: self.sample_rate,
+            frame_index: self.frame_index,
+            onset_flux: self.onset.pulse,
+            bands: self
+                .band_ranges
+                .iter()
+                .zip(&self.smoothers)
+                .map(|(range, smoother)| {
+                    let normalized_level = smoother.value();
+                    FrequencyBand {
+                        center_hz: range.center_hz,
+                        level_db: self.config.min_db * (1.0 - normalized_level),
+                        normalized_level,
+                    }
+                })
+                .collect(),
+        }))
     }
 
-    fn analyze_window(&mut self) -> Result<SpectrumSnapshot, DspError> {
+    fn analyze_window(&mut self) -> Result<(), DspError> {
         for (index, sample) in self.samples.iter().enumerate() {
             self.fft_input[index] = *sample * self.window[index];
         }
-
+        self.fft_input[self.window.len()..].fill(0.0);
         self.fft
-            .process(&mut self.fft_input, &mut self.fft_output)
+            .process_with_scratch(&mut self.fft_input, &mut self.fft_output, &mut self.scratch)
             .map_err(|error| DspError::Fft(error.to_string()))?;
 
-        self.raw_band_levels.fill(self.config.min_db);
-        for (band_index, range) in self.band_ranges.iter().enumerate() {
-            let mut peak_db = self.config.min_db;
-            let mut squared_sum = 0.0_f64;
-            let mut bin_count = 0_u32;
+        // Debug: 2026-12-25 16:51 - 单边功率域聚合，每频段仅转换一次 dB
+        let gain_squared = f64::from(self.window_gain).powi(2);
+        for (i, range) in self.band_ranges.iter().enumerate() {
+            let mut power = 0.0_f64;
             for bin in range.start_bin..=range.end_bin {
-                let Some(value) = self.fft_output.get(bin) else {
-                    continue;
+                let value = self.fft_output[bin];
+                let scale = if bin == 0 || bin * 2 == self.fft_input.len() {
+                    1.0
+                } else {
+                    4.0
                 };
-                match self.aggregation {
-                    BandAggregation::Max => {
-                        peak_db = peak_db.max(magnitude_to_db(
-                            value.norm(),
-                            bin,
-                            self.config.fft_size,
-                            self.window_gain,
-                            self.config.min_db,
-                        ));
-                    }
-                    BandAggregation::Rms => {
-                        // AI Fix - 2026-12-01 11:16 - 在线性幅度域求均方根，再转换为 dB
-                        let is_nyquist =
-                            self.config.fft_size % 2 == 0 && bin == self.config.fft_size / 2;
-                        let scale = if bin == 0 || is_nyquist { 1.0 } else { 2.0 };
-                        let amplitude = f64::from(value.re).hypot(f64::from(value.im)) * scale
-                            / f64::from(self.window_gain);
-                        if amplitude.is_finite() {
-                            squared_sum += amplitude * amplitude;
-                        }
-                        bin_count += 1;
+                let p = (f64::from(value.re).powi(2) + f64::from(value.im).powi(2)) * scale;
+                if p.is_finite() {
+                    if self.options.aggregation == BandAggregation::Max {
+                        power = power.max(p);
+                    } else {
+                        power += p;
                     }
                 }
             }
-            if self.aggregation == BandAggregation::Rms && bin_count > 0 {
-                let rms = (squared_sum / f64::from(bin_count)).sqrt();
-                let floor = 10.0_f64.powf(f64::from(self.config.min_db) / 20.0);
-                peak_db = (20.0 * rms.max(floor).log10()).clamp(f64::from(self.config.min_db), 0.0)
-                    as f32;
-            }
-            self.raw_band_levels[band_index] = finite_or(peak_db, self.config.min_db);
+            let db = 10.0
+                * (power * self.band_scale[i].0 / gain_squared)
+                    .max(f64::MIN_POSITIVE)
+                    .log10();
+            self.raw_band_levels[i] = (db as f32).min(0.0);
         }
 
-        let elapsed_seconds = self.config.hop_size as f32 / self.sample_rate as f32;
-        let bands = self
-            .raw_band_levels
-            .iter()
-            .zip(self.smoothers.iter_mut())
-            .zip(self.band_ranges.iter())
-            .map(|((level_db, smoother), range)| {
-                let normalized = normalize_db(*level_db, self.config.min_db);
-                let smoothed = smoother.advance(normalized, elapsed_seconds);
-                let smoothed_db = self.config.min_db + smoothed * -self.config.min_db;
-                FrequencyBand {
-                    center_hz: range.center_hz,
-                    level_db: finite_or(smoothed_db, self.config.min_db),
-                    normalized_level: finite_or(smoothed, 0.0).clamp(0.0, 1.0),
-                }
-            })
-            .collect();
-
+        // Debug: 2026-12-25 16:51 - 先提取瞬态，再跟踪参考电平，绝对门限阻止增益抬高底噪
+        let dt = self.config.hop_size as f32 / self.sample_rate as f32;
+        self.onset.advance(&self.raw_band_levels, dt);
+        if self.options.agc {
+            let peak = self
+                .raw_band_levels
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+            if peak > -52.0 {
+                let time = if peak > self.reference_db { 0.3 } else { 4.0 };
+                self.reference_db +=
+                    (peak.max(-36.0) - self.reference_db) * (1.0 - (-dt / time).exp());
+            }
+        }
+        for (i, &db) in self.raw_band_levels.iter().enumerate() {
+            let gate = if self.options.agc {
+                ((db + 56.0) / 4.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let target = normalize_db(
+                db + self.band_scale[i].1 - self.reference_db,
+                self.config.min_db,
+            );
+            self.smoothers[i].advance(gate * target, dt);
+        }
         self.frame_index = self.frame_index.wrapping_add(1);
-        Ok(SpectrumSnapshot {
-            sample_rate: self.sample_rate,
-            frame_index: self.frame_index,
-            bands,
-        })
+        Ok(())
     }
 }
 
@@ -505,28 +662,6 @@ fn build_band_ranges(
             }
         })
         .collect()
-}
-
-fn magnitude_to_db(
-    magnitude: f32,
-    bin: usize,
-    fft_size: usize,
-    window_gain: f32,
-    min_db: f32,
-) -> f32 {
-    if !magnitude.is_finite() || !window_gain.is_finite() || window_gain <= 0.0 {
-        return min_db;
-    }
-
-    let is_nyquist = fft_size % 2 == 0 && bin == fft_size / 2;
-    let scale = if bin == 0 || is_nyquist { 1.0 } else { 2.0 };
-    let amplitude = magnitude * scale / window_gain;
-    if !amplitude.is_finite() {
-        return min_db;
-    }
-
-    let floor_amplitude = 10.0_f32.powf(min_db / 20.0);
-    (20.0 * amplitude.max(floor_amplitude).log10()).clamp(min_db, 0.0)
 }
 
 fn normalize_db(level_db: f32, min_db: f32) -> f32 {
@@ -911,5 +1046,151 @@ mod tests {
 
         assert_eq!(analyzer.sample_rate(), 44_100);
         assert!(analyzer.process(&vec![0.0; 4096]).is_ok());
+    }
+
+    // Debug: 2026-12-25 16:54 - 检查采样率变化下的 DC 抑制和通带幅度
+    #[test]
+    fn dc_blocker_preserves_tone_and_removes_bias() {
+        for rate in [44100, 48000, 96000] {
+            let mut filter = DcBlocker::new(rate);
+            let mut output = vec![0.0; rate as usize];
+            let bias = vec![0.1; output.len()];
+            filter.filter(&bias, &mut output);
+            assert!(filter.filter(&bias, &mut output) < 1e-6);
+            let input: Vec<_> = sine_wave(rate, 440.0, output.len())
+                .iter()
+                .map(|x| x * 0.5 + 0.1)
+                .collect();
+            filter.filter(&input, &mut output);
+            let power = output[output.len() / 2..]
+                .iter()
+                .map(|x| x * x)
+                .sum::<f32>()
+                * 2.0
+                / output.len() as f32;
+            assert!((power - 0.125).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn padding_keeps_window_cadence_and_wide_band_amplitude() {
+        let tone = sine_wave(48000, 750.0, 32768);
+        let mut levels = Vec::new();
+        for aggregation in [
+            BandAggregation::Max,
+            BandAggregation::Energy,
+            BandAggregation::Rms,
+        ] {
+            for zero_pad in [false, true] {
+                let mut a = Analyzer::with_options(
+                    48000,
+                    DspConfig {
+                        band_count: 1,
+                        ..test_config()
+                    },
+                    AnalysisOptions {
+                        aggregation,
+                        zero_pad,
+                        ..Default::default()
+                    },
+                )
+                .expect("config");
+                assert_eq!(a.fft_input.len(), if zero_pad { 8192 } else { 4096 });
+                let s = a.process(&tone).expect("process").expect("frame");
+                assert_eq!(s.frame_index, 57);
+                levels.push(s.bands[0].level_db);
+            }
+        }
+        for pair in levels.chunks_exact(2) {
+            assert!((pair[0] - pair[1]).abs() < 0.02);
+        }
+        assert!(levels[0] > levels[2] && levels[2] > levels[4]);
+        assert!((levels[2] - levels[4] - 5.0 * 1705_f32.log10()).abs() < 0.02);
+    }
+
+    #[test]
+    fn agc_releases_recovers_and_gates_noise_after_quiet_passage() {
+        let mut a = Analyzer::with_options(
+            48000,
+            DspConfig {
+                fft_size: 1024,
+                ..test_config()
+            },
+            AnalysisOptions {
+                agc: true,
+                ..Default::default()
+            },
+        )
+        .expect("config");
+        let tone = sine_wave(48000, 750.0, 48000);
+        let quiet: Vec<_> = tone.iter().map(|x| x * 0.03162278).collect();
+        let noise: Vec<_> = tone.iter().map(|x| x * 0.0012589).collect();
+        for _ in 0..6 {
+            a.process(&quiet).expect("process");
+        }
+        assert!((-25.0..-22.0).contains(&a.reference_db));
+        assert!(a.smoothers.iter().any(|s| s.value() > 0.8));
+        a.process(&noise).expect("noise");
+        let frozen = a.reference_db;
+        let frame = a.process(&noise).expect("noise").expect("frame");
+        assert_eq!(frozen, a.reference_db);
+        assert!(peak_band(&frame).normalized_level < 0.001);
+        assert_eq!(frame.onset_flux, 0.0);
+        a.process(&tone).expect("loud");
+        assert!(a.reference_db > -1.0);
+        a.reset();
+        assert_eq!(a.reference_db, 0.0);
+        assert_eq!(a.onset.pulse, 0.0);
+    }
+
+    #[test]
+    fn onset_survives_skipped_frames_then_decays_without_agc_feedback() {
+        let mut a = Analyzer::with_options(
+            48000,
+            test_config(),
+            AnalysisOptions {
+                agc: true,
+                zero_pad: true,
+                tilt_db_per_octave: 4.5,
+                ..Default::default()
+            },
+        )
+        .expect("config");
+        let tone = sine_wave(48000, 750.0, 48000);
+        let first = a.process(&tone[..5120]).expect("initial").expect("frame");
+        assert!(first.onset_flux > 0.5 && first.onset_flux <= 1.0);
+        let last = a.process(&tone[5120..]).expect("continued").expect("frame");
+        assert!(last.onset_flux < 0.01);
+        assert!(
+            a.band_scale
+                .iter()
+                .all(|&(_, tilt)| (-3.0..=6.0).contains(&tilt))
+        );
+        let silent = a
+            .process(&[f32::NAN; 8192])
+            .expect("silence")
+            .expect("frame");
+        assert_eq!(silent.onset_flux, 0.0);
+    }
+
+    #[test]
+    fn arbitrary_input_chunks_match_one_continuous_stream() {
+        let options = AnalysisOptions {
+            zero_pad: true,
+            agc: true,
+            aggregation: BandAggregation::Energy,
+            tilt_db_per_octave: 1.5,
+        };
+        let mut whole = Analyzer::with_options(44100, test_config(), options).expect("whole");
+        let mut split = Analyzer::with_options(44100, test_config(), options).expect("split");
+        let input = sine_wave(44100, 440.0, 24576);
+        let expected = whole.process(&input).expect("whole");
+        let mut last = None;
+        for chunk in input.chunks(357) {
+            if let Some(s) = split.process(chunk).expect("chunk") {
+                last = Some(s);
+            }
+        }
+        assert_eq!(last, expected);
     }
 }

@@ -11,7 +11,7 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use fft_plug::pipeline::Pipeline;
 
 use crate::audio::AudioStatus;
-use crate::render::{GlRenderer, RenderMode};
+use crate::render::{GlRenderer, RenderMode, VisualOptions};
 
 const LAYER_NAMESPACE: &str = "fft-plug";
 const SLEEP_WAKE_POLL: Duration = Duration::from_millis(80);
@@ -50,6 +50,9 @@ impl std::error::Error for ShellError {}
 
 pub fn run(
     mode: RenderMode,
+    // Debug: 2026-12-25 16:53 - 视觉开关和帧率上限只影响 UI
+    visual: VisualOptions,
+    max_fps: Option<u32>,
     pipeline: Arc<Pipeline>,
     audio_status: Arc<AudioStatus>,
     debug: bool,
@@ -88,7 +91,8 @@ pub fn run(
             }
             build_window(
                 application,
-                mode,
+                (mode, visual),
+                max_fps,
                 Arc::clone(&pipeline),
                 Arc::clone(&audio_status),
                 debug,
@@ -124,7 +128,8 @@ fn install_unix_signal_handlers(application: &gtk::Application) {
 
 fn build_window(
     application: &gtk::Application,
-    mode: RenderMode,
+    (mode, visual): (RenderMode, VisualOptions),
+    max_fps: Option<u32>,
     pipeline: Arc<Pipeline>,
     audio_status: Arc<AudioStatus>,
     debug: bool,
@@ -172,7 +177,7 @@ fn build_window(
     area.set_vexpand(true);
     area.set_can_target(false);
 
-    let renderer = Rc::new(RefCell::new(GlRenderer::new()));
+    let renderer = Rc::new(RefCell::new(GlRenderer::with_options(visual)));
     let render_requested = Rc::new(Cell::new(false));
     let tick_callback = Rc::new(RefCell::new(None));
     {
@@ -218,6 +223,7 @@ fn build_window(
     // 空闲时继续随显示器刷新唤醒 GTK 主线程。
     {
         ensure_tick_callback(
+            max_fps,
             &area,
             Rc::clone(&render_requested),
             Rc::clone(&tick_callback),
@@ -236,6 +242,7 @@ fn build_window(
             {
                 render_requested.set(true);
                 ensure_tick_callback(
+                    max_fps,
                     &area,
                     Rc::clone(&render_requested),
                     Rc::clone(&tick_callback),
@@ -307,6 +314,7 @@ fn build_window(
 }
 
 fn ensure_tick_callback(
+    max_fps: Option<u32>,
     area: &gtk::GLArea,
     render_requested: Rc<Cell<bool>>,
     tick_callback: Rc<RefCell<Option<gtk::TickCallbackId>>>,
@@ -316,9 +324,13 @@ fn ensure_tick_callback(
     }
 
     let callback_slot = Rc::clone(&tick_callback);
-    let callback_id = area.add_tick_callback(move |area, _frame_clock| {
+    // Debug: 2026-12-25 16:53 - 仅跳过多余重绘请求，唤醒时重置截止时间
+    let deadline = Cell::new(0);
+    let callback_id = area.add_tick_callback(move |area, clock| {
         if render_requested.get() {
-            area.queue_render();
+            if should_render(clock.frame_time(), max_fps, &deadline) {
+                area.queue_render();
+            }
             gtk::glib::ControlFlow::Continue
         } else {
             // Returning Break removes the GTK callback. Drop the handle from the slot so the
@@ -328,6 +340,37 @@ fn ensure_tick_callback(
         }
     });
     *tick_callback.borrow_mut() = Some(callback_id);
+}
+
+fn should_render(now: i64, max_fps: Option<u32>, deadline: &Cell<i64>) -> bool {
+    let Some(fps) = max_fps else { return true };
+    let interval = 1_000_000 / i64::from(fps);
+    if now < deadline.get() {
+        return false;
+    }
+    // 保留帧间余数，避免非整数刷新率比值下长期偏慢，停顿后不追帧。
+    deadline.set(
+        if now - deadline.get() >= interval {
+            now
+        } else {
+            deadline.get()
+        } + interval,
+    );
+    true
+}
+
+#[test]
+fn frame_ceiling_tracks_elapsed_time() {
+    for hz in [60, 120, 144, 160] {
+        let deadline = Cell::new(0);
+        let count = (0..hz)
+            .filter(|i| should_render(i * 1_000_000 / hz, Some(60), &deadline))
+            .count();
+        assert_eq!(count, 60);
+        assert!(should_render(5_000_000, Some(60), &deadline));
+        assert!(!should_render(5_000_001, Some(60), &deadline));
+        assert!(should_render(5_000_001, None, &deadline));
+    }
 }
 
 fn install_transparent_css() {

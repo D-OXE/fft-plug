@@ -78,9 +78,16 @@ void main() {
         return;
     }
     // Both vertices of a column carry its normalized height in the alpha slot.
-    float top = v_color.a * area.x;
+    // Debug: 2026-12-25 16:53 - 负视口高度标记 Curve，复用轮廓法向距离
+    float top = v_color.a * abs(area.x);
     float dy = top - gl_FragCoord.y;
     float distanceIn = dy / length(vec2(dFdx(top), 1.0));
+    if (area.x < 0.0) {
+        float radius = 1.5 * area.y;
+        float a = area.z * (1.0 - smoothstep(radius - 0.5, radius + 0.5, abs(distanceIn)));
+        color = vec4(v_color.rgb * a, a);
+        return;
+    }
     float coverage = smoothstep(-0.5, 0.5, distanceIn);
     float rim = 1.0 - smoothstep(2.0 * area.y - 0.5, 2.0 * area.y + 0.5, distanceIn);
     float t = clamp(gl_FragCoord.y / max(top, 0.5), 0.0, 1.0);
@@ -133,7 +140,16 @@ pub struct RenderStats {
     pub frame_age_ms: Option<u64>,
 }
 
+// Debug: 2026-12-25 16:53 - 保留旧配色与固定 EQ 的独立对照
+#[derive(Clone, Copy)]
+pub struct VisualOptions {
+    pub classic: bool,
+    pub area_eq: bool,
+}
+
 pub struct GlRenderer {
+    visual: VisualOptions,
+    onset_flux: f32,
     program: u32,
     area_uniform: i32,
     vao: u32,
@@ -166,7 +182,16 @@ pub struct GlRenderer {
 
 impl GlRenderer {
     pub fn new() -> Self {
+        Self::with_options(VisualOptions {
+            classic: false,
+            area_eq: true,
+        })
+    }
+
+    pub fn with_options(visual: VisualOptions) -> Self {
         Self {
+            visual,
+            onset_flux: 0.0,
             program: 0,
             area_uniform: -1,
             vao: 0,
@@ -306,7 +331,7 @@ impl GlRenderer {
                 self.build_area(false);
             }
             RenderMode::Bars => self.build_bars(lifecycle_alpha),
-            RenderMode::Curve => self.build_curve(lifecycle_alpha),
+            RenderMode::Curve => self.build_strip(false, true),
         }
 
         // SAFETY: render is called by GtkGLArea while its context is current. The vertex slice is
@@ -343,14 +368,20 @@ impl GlRenderer {
                             gl::DrawArrays(gl::TRIANGLE_STRIP, start, strip);
                         }
                     }
-                    RenderMode::Bars | RenderMode::Curve => {
+                    // Debug: 2026-12-25 16:53 - Curve 用独立抗锯齿条带，透明度跟随生命周期
+                    RenderMode::Curve => {
+                        gl::Uniform4f(
+                            self.area_uniform,
+                            -(height as f32),
+                            self.scale_factor as f32,
+                            lifecycle_alpha,
+                            0.0,
+                        );
+                        gl::DrawArrays(gl::TRIANGLE_STRIP, 0, self.vertex_count);
+                    }
+                    RenderMode::Bars => {
                         gl::Uniform4f(self.area_uniform, 0.0, 0.0, 0.0, 0.0);
-                        let primitive = if matches!(mode, RenderMode::Bars) {
-                            gl::TRIANGLES
-                        } else {
-                            gl::LINE_STRIP
-                        };
-                        gl::DrawArrays(primitive, 0, self.vertex_count);
+                        gl::DrawArrays(gl::TRIANGLES, 0, self.vertex_count);
                     }
                 }
             }
@@ -380,6 +411,8 @@ impl GlRenderer {
         if snapshot.frame_index == self.last_snapshot {
             return;
         }
+        // Debug: 2026-12-25 16:53 - 只消费最新瞬态包络，不重复触发
+        self.onset_flux = finite_level(snapshot.onset_flux);
         self.last_snapshot = snapshot.frame_index;
         self.note_snapshot_arrival(now);
         self.bass_bands = snapshot
@@ -395,7 +428,9 @@ impl GlRenderer {
             let mut level = finite_level(band.normalized_level);
             if matches!(mode, RenderMode::Area) {
                 let (boosted, detail) = area_response(band.center_hz, level);
-                level = boosted;
+                if self.visual.area_eq {
+                    level = boosted;
+                }
                 self.area_detail.push(detail);
             }
             self.current_levels.push(level);
@@ -485,6 +520,7 @@ impl GlRenderer {
             self.bass_pulse = 0.0;
         }
         if activity == ActivityState::Sleeping && self.fade_is_complete() {
+            self.onset_flux = 0.0;
             self.trail_levels.fill(0.0);
             self.bass_pulse = 0.0;
             return;
@@ -501,7 +537,13 @@ impl GlRenderer {
             .map(finite_level)
             .fold(0.0_f32, f32::max);
         let target = if activity == ActivityState::Active {
-            ((bass - 0.25) / 0.55).clamp(0.0, 1.0)
+            // Debug: 2026-12-25 16:53 - 光晕与流速共同响应低音和谱通量
+            let strength = ((bass - 0.25) / 0.55).clamp(0.0, 1.0);
+            if self.visual.classic {
+                strength
+            } else {
+                0.5 * (strength + self.onset_flux)
+            }
         } else {
             0.0
         };
@@ -531,12 +573,22 @@ impl GlRenderer {
             / 16.0
     }
 
+    // Debug: 2026-12-25 16:53 - 三种几何共用同一色环
+    fn rgb(&self, x: f32, phase: f32) -> [f32; 3] {
+        let position = (x + 1.0) * 0.5;
+        if self.visual.classic {
+            color::hue_to_rgb(
+                color::hue_at(position, phase),
+                color::RAINBOW_SATURATION + 0.09 * self.bass_pulse,
+                color::RAINBOW_LIGHTNESS,
+            )
+        } else {
+            color::rainbow_rgb(position, phase)
+        }
+    }
+
     fn area_column(&mut self, x: f32, level: f32, phase: f32) {
-        let rgb = color::hue_to_rgb(
-            color::hue_at((x + 1.0) * 0.5, phase),
-            color::RAINBOW_SATURATION + 0.09 * self.bass_pulse,
-            color::RAINBOW_LIGHTNESS,
-        );
+        let rgb = self.rgb(x, phase);
         let height = BAR_MAX_HEIGHT_FRACTION * finite_level(level);
         let data = [rgb[0], rgb[1], rgb[2], height];
         self.push_vertex(x, -1.0, data);
@@ -545,6 +597,11 @@ impl GlRenderer {
 
     // 单调 Hermite 插值，首尾半个频段延伸到屏幕边缘
     fn build_area(&mut self, trail: bool) {
+        self.build_strip(trail, false);
+    }
+
+    // Debug: 2026-12-25 16:53 - 共享 Hermite 轮廓，Curve 在两侧保留抗锯齿覆盖
+    fn build_strip(&mut self, trail: bool, curve: bool) {
         let start = self.vertex_data.len();
         let phase = self.rainbow_phase + if trail { 15.0 / 360.0 } else { 0.0 };
         // Debug: 2026-12-12 19:40 - 高频保留窄峰，低频和中频沿用五点平滑
@@ -595,13 +652,27 @@ impl GlRenderer {
         let stride = FLOATS_PER_VERTEX;
         let w = (self.logical_width * self.scale_factor).max(1) as f32;
         let h = (self.logical_height * self.scale_factor).max(1) as f32;
+        if curve {
+            for column in self.vertex_data[start..].chunks_exact_mut(2 * stride) {
+                column[1] = column[stride + 1];
+            }
+        }
         for i in (start + stride..self.vertex_data.len() - 2 * stride).step_by(2 * stride) {
             let j = i + 2 * stride;
             let dx = (self.vertex_data[j] - self.vertex_data[i]) * w;
             let dy = self.vertex_data[j + 5] - self.vertex_data[i + 5];
             let pad = 1.0 / h + 2.0 * dy.abs() / dx.max(f32::EPSILON);
+            let pad = if curve {
+                pad * (3.0 * self.scale_factor as f32 + 1.0)
+            } else {
+                pad
+            };
             for k in [i, j] {
                 let top = -1.0 + 2.0 * self.vertex_data[k + 5];
+                if curve {
+                    let bottom = k + 1 - stride;
+                    self.vertex_data[bottom] = self.vertex_data[bottom].min((top - pad).max(-1.0));
+                }
                 self.vertex_data[k + 1] = self.vertex_data[k + 1].max((top + pad).min(1.0));
             }
         }
@@ -628,8 +699,8 @@ impl GlRenderer {
             let bottom = -1.0;
             let top = bottom + 2.0 * BAR_MAX_HEIGHT_FRACTION * finite_level(level);
 
-            let left_rgb = color::rainbow_rgb((color_left + 1.0) * 0.5, self.rainbow_phase);
-            let right_rgb = color::rainbow_rgb((color_right + 1.0) * 0.5, self.rainbow_phase);
+            let left_rgb = self.rgb(color_left, self.rainbow_phase);
+            let right_rgb = self.rgb(color_right, self.rainbow_phase);
             let left_bottom =
                 material_color(left_rgb, 0.72, color::MATERIAL_ALPHA * lifecycle_alpha);
             let right_bottom =
@@ -656,37 +727,6 @@ impl GlRenderer {
                 self.push_vertex(right, top, right_highlight);
                 self.push_vertex(left, top, left_highlight);
             }
-        }
-        self.vertex_count = (self.vertex_data.len() / FLOATS_PER_VERTEX) as i32;
-    }
-
-    fn build_curve(&mut self, alpha: f32) {
-        let count = self.displayed_levels.len();
-        if count == 0 {
-            self.vertex_count = 0;
-            return;
-        }
-        for index in 0..count {
-            let current = self.displayed_levels[index];
-            let previous = if index == 0 {
-                current
-            } else {
-                self.displayed_levels[index - 1]
-            };
-            let next = self
-                .displayed_levels
-                .get(index + 1)
-                .copied()
-                .unwrap_or(current);
-            let level = finite_level((previous + 2.0 * current + next) * 0.25);
-            let x = if count == 1 {
-                0.0
-            } else {
-                -1.0 + 2.0 * index as f32 / (count - 1) as f32
-            };
-            let y = -0.98 + 1.92 * level;
-            let color = [0.15 + 0.8 * level, 0.72 - 0.35 * level, 0.98, alpha];
-            self.push_vertex(x, y, color);
         }
         self.vertex_count = (self.vertex_data.len() / FLOATS_PER_VERTEX) as i32;
     }
@@ -1197,5 +1237,32 @@ mod tests {
         renderer.advance_levels(0.008, ActivityState::Active);
 
         assert!((0.20..0.23).contains(&renderer.displayed_levels[0]));
+    }
+
+    // Debug: 2026-12-25 16:54 - 验证条带覆盖与瞬态联动
+    #[test]
+    fn curve_straddles_contour_at_eighty_percent() {
+        let mut r = renderer_with_levels(&[1.0, 1.0, 1.0]);
+        r.logical_width = 1280;
+        r.logical_height = 720;
+        r.scale_factor = 2;
+        r.build_strip(false, true);
+        assert!(r.vertex_count > 6);
+        for pair in r.vertex_data.chunks_exact(2 * FLOATS_PER_VERTEX) {
+            assert_eq!(pair[5], 0.8);
+            assert!(pair[1] < 0.6 && pair[FLOATS_PER_VERTEX + 1] > 0.6);
+            assert!(pair.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn non_bass_onset_drives_only_new_area_effect() {
+        for classic in [true, false] {
+            let mut r = renderer_with_levels(&[0.0, 0.8]);
+            r.visual.classic = classic;
+            r.onset_flux = 1.0;
+            r.advance_area(0.02, ActivityState::Active);
+            assert_eq!(r.bass_pulse > 0.0, !classic);
+        }
     }
 }

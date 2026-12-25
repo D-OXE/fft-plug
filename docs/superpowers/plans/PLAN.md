@@ -22,6 +22,18 @@ OpenGL Area / Bars / Curve
 
 ## 当前落地状态
 
+<!-- Debug: 2026-12-25 16:56 - 记录 test 分支音频视觉实现与验证边界 -->
+### 2026-12-25 音频与视觉优化
+
+- DSP worker 在静音检测前执行随采样率调整的 5 Hz 去直流，再把同一批样本交给分析器。连续滑窗和 FFT scratch 复用，每批仅构造最终快照，保留不可变 Arc 所有权。
+- 原 4096/512、64 频段、Max/RMS 语义与服务参数保留。新增 `--aggregation energy`（未补零时功率和除以 N 的平方根再开方）、`--zero-pad`（两倍网格，按物理带宽修正）、`--tilt`（默认 0）、`--agc`（绝对门限独立于增益）。Energy、正 Tilt 或 AGC 会停用 Area 固定增益。选项范围见 README。
+- 新快照包含增益处理前计算的 `onset_flux`。Area 默认混合低频和瞬态，三种模式使用 Oklch 色环。`--classic` 可对照 HSL 和纯低音联动。Curve 改为抗锯齿 Hermite 条带。`--max-fps` 可限制主动重绘，默认跟随 GTK。
+- 离线验收使用三个仓库 WAV。48 kHz 等幅分段单音每段从 0.75 s 起取最大频段高度，关闭 AGC、Tilt 和补零，16 kHz 的 RMS / Energy 分别约 53.9% / 71.8%，30 Hz 均约 84.9%。这些是 Analyzer 输出，未应用 Area 视觉增益或空间平滑。
+- 独立 release 测试程序按 512 样本节奏将 WAV 和直流静音段写入 PcmRing，启用 Energy、AGC 和补零。27.46 s 内发布和消费各 1,317,600 个采样，覆盖与拒收均为 0，三次进入休眠，后两段重新唤醒。仅验证 ring 到 worker，不含 PipeWire、GTK 或 GPU。
+- 待验收项包括真实音乐、桌面颜色、缩放、限帧功耗和静音停绘。双尺度 FFT 及更长变换暂缓，补零只细化网格。
+
+### 历史基线
+
 <!-- Debug: 2026-12-12 19:43 - 新增默认面积模式 -->
 <!-- Debug: 2026-12-12 19:08 - 正式服务使用面积图 -->
 <!-- Debug: 2026-12-12 19:17 - 更新面积图渲染 -->
@@ -515,7 +527,7 @@ Arch 本地 `PKGBUILD` 和 `config/systemd/user/fft.service` 已实现；包内�
 | 柱体材质 alpha | 0.45 | 与活动淡入/淡出 alpha 分离 |
 | 顶部高光 alpha | 0.68 | 只强调轮廓，不扩散成 bloom |
 
-颜色模型第一版使用受限 HSL/HSV，并对最终 RGB 执行 finite 与 `[0, 1]` clamp。若真实 A/B 明确显示黄色过亮、蓝色过暗，再将颜色生成替换为固定 lightness/chroma 的 Oklch/Oklab 色环；不在没有视觉证据时先增加这部分复杂度。
+首版 HSL 参数保留在 `--classic` 对照路径，默认 Oklch 的视觉效果仍待真机比较。
 
 色相定义：
 
@@ -703,7 +715,7 @@ cargo test
 | 风险 | 影响 | 对策 |
 | --- | --- | --- |
 | 彩虹动画过快或过饱和 | 视觉疲劳、抢占桌面注意力 | 30 s 周期、限制饱和度和亮度，真实 A/B 后再调整 |
-| HSL/HSV 不同色相感知亮度不一致 | 黄色过亮、蓝色过暗 | 先限制 lightness/value；有明确证据后再改 Oklch/Oklab |
+| HSL/HSV 不同色相感知亮度不一致 | 黄色过亮、蓝色过暗 | 对照默认 Oklch 和经典 HSL 色环 |
 | niri 规则误用 `blur true` | 形成整层矩形底板 | 仅保留 `xray true`；逐柱 region 当前因 GTK 4.24 占用 effect 对象而不可用，保持无 blur 降级 |
 | 亮色或复杂壁纸降低柱体对比度 | 柱体难以辨认 | 中性遮罩、顶部高光和有限的边缘强调 |
 | 彩虹动画阻止睡眠 | 空闲 GPU/CPU 占用回升 | phase 服从 ActivityState；SLEEPING 冻结并移除 tick |

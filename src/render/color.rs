@@ -45,11 +45,48 @@ pub fn hue_at(normalized_x: f32, phase: f32) -> f32 {
 
 /// Generate the default constrained rainbow colour for a normalized horizontal position.
 pub fn rainbow_rgb(normalized_x: f32, phase: f32) -> [f32; 3] {
-    hue_to_rgb(
-        hue_at(normalized_x, phase),
-        RAINBOW_SATURATION,
-        RAINBOW_LIGHTNESS,
-    )
+    // Debug: 2026-12-25 16:53 - 缓存一度间隔的 Oklch 色环，逐顶点只做连续插值
+    static RING: std::sync::OnceLock<[[f32; 3]; 360]> = std::sync::OnceLock::new();
+    let ring = RING.get_or_init(|| std::array::from_fn(|i| oklch_rgb(i as f32)));
+    let position = hue_at(normalized_x, phase) * 360.0;
+    let i = position as usize % 360;
+    let a = ring[i];
+    let b = ring[(i + 1) % 360];
+    std::array::from_fn(|j| a[j] + (b[j] - a[j]) * position.fract())
+}
+
+// Debug: 2026-12-25 16:53 - 固定感知亮度，超出 sRGB 色域时仅降低色度
+fn oklch_rgb(degrees: f32) -> [f32; 3] {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let linear = |chroma: f32| {
+        let a = chroma * cos;
+        let b = chroma * sin;
+        let l = (0.72 + 0.39633778 * a + 0.21580376 * b).powi(3);
+        let m = (0.72 - 0.105561346 * a - 0.06385417 * b).powi(3);
+        let s = (0.72 - 0.08948418 * a - 1.2914855 * b).powi(3);
+        [
+            4.0767417 * l - 3.3077116 * m + 0.23096994 * s,
+            -1.268438 * l + 2.6097574 * m - 0.3413194 * s,
+            -0.0041960863 * l - 0.7034186 * m + 1.7076147 * s,
+        ]
+    };
+    let mut low = 0.0;
+    let mut high = 0.14;
+    for _ in 0..12 {
+        let c = (low + high) * 0.5;
+        if linear(c).iter().all(|v| (0.0..=1.0).contains(v)) {
+            low = c;
+        } else {
+            high = c;
+        }
+    }
+    linear(low).map(|v| {
+        unit(if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        })
+    })
 }
 
 /// Convert HSL to finite, clamped RGB values.
@@ -134,6 +171,21 @@ mod tests {
         let phase = 0.73;
         assert_close(hue_at(0.0, phase), hue_at(1.0, phase), f32::EPSILON);
         assert_eq!(hue_at(f32::NAN, phase), hue_at(0.0, phase));
+    }
+
+    // Debug: 2026-12-25 16:53 - 核对完整色环及回绕接缝
+    #[test]
+    fn palette_is_bounded_and_wraps() {
+        for i in 0..360 {
+            let rgb = rainbow_rgb(i as f32 / 360.0, 0.0);
+            assert!(rgb.iter().all(|v| (0.0..=1.0).contains(v)));
+        }
+        let edge = rainbow_rgb(0.99999, 0.0);
+        for (a, b) in edge.into_iter().zip(rainbow_rgb(0.0, 0.0)) {
+            assert_close(a, b, 0.001);
+        }
+        assert_ne!(edge, hue_to_rgb(0.0, RAINBOW_SATURATION, RAINBOW_LIGHTNESS));
+        const { assert!(MATERIAL_ALPHA < HIGHLIGHT_ALPHA) };
     }
 
     #[test]

@@ -56,6 +56,28 @@ cargo run -- --mode bars --aggregation rms
 <!-- AI Fix - 2026-12-01 11:16 - 说明 Max 和 RMS 频段聚合的对照方法 -->
 `--aggregation` 默认为 `max`：取频段内最强的 FFT 分量；选择 `rms` 时，对频段内各分量的线性幅度求均方根，再转换成 dB。RMS 会降低宽频段中单个窄峰的高度，两种模式使用相同的 dB 范围和平滑参数。
 
+<!-- Debug: 2026-12-25 16:56 - 说明可独立对照的频谱和视觉选项 -->
+### 音频与视觉对照
+
+以下命令用于单独启动一个实例。已有同一 GTK 应用运行时不要叠加启动。仓库内的服务配置仍选择 `rms` 和 `balanced`。
+
+```bash
+cargo build --release --all-features
+GSK_RENDERER=gl ./target/release/fft-plug --mode area --aggregation rms --classic
+GSK_RENDERER=gl ./target/release/fft-plug --mode area --aggregation energy --agc --zero-pad --debug
+```
+
+| 参数 | 默认 | 效果 |
+| --- | --- | --- |
+| `--aggregation energy` | `max` | 部分补偿宽带中的稀疏峰值。幅值为 RMS × max(1, N / P) 的四次方根，其中 N 是频段内的 bin 数，P 是补零倍数 |
+| `--zero-pad` | 关闭 | 对 4096 个 Hann 加窗采样补零到 8192 点。48 kHz 下网格从 11.72 Hz 变为 5.86 Hz，物理窗长、主瓣宽度与 hop 不变 |
+| `--tilt` | 0 | 以 1 kHz 为基准，接受 0–4.5 dB/oct，将单频段增益限制在 −3 到 +6 dB |
+| `--agc` | 关闭 | 参考电平在 −36 到 0 dB 之间变化，上移时间常数 0.3 s，下移 4 s。峰值不超过 −52 dB 时冻结，单频段在 −56 到 −52 dB 之间逐渐开门 |
+| `--classic` | 关闭 | 使用原 HSL 色环及 Area 纯低频联动，保留去直流和新版 Curve 几何 |
+| `--max-fps` | 跟随显示器 | 接受 10–1000，按 GTK frame clock 限制主动重绘的平均频率，唤醒立即请求绘制，不改变 FFT 节奏 |
+
+启用 `energy`、非零 Tilt 或 AGC 时，Area 跳过固定的频段增益，仍保留高频细节混合。建议先只改聚合，再逐项开启其他选项。AGC 仅改变显示，`FrequencyBand.level_db` 表示平滑后的相对显示电平。静音判断使用 worker 侧 5 Hz 一阶高通后的时域峰值，与 AGC 无关。采样率变化或 PCM 不连续时重置滤波和分析状态。
+
 <!-- AI Fix - 2026-12-10 08:35 - 同步当前显示范围和柱体相邻平滑比例 -->
 显示范围为 -60～0 dB。柱状图在绘制时将相邻柱高按 1:12:1 加权平滑；这项空间平滑不改变频段划分或 DSP 快照。
 
@@ -223,10 +245,10 @@ SLEEPING
 `fft-plug --mode area` 对频段高度做 1:4:6:4:1 五点平滑，再用单调三次 Hermite 插值连接各频段中心。轮廓约两个逻辑像素宽，边缘抗锯齿。彩虹填充的 Alpha 从底部 3% 按相对高度的平方增加到顶部 55%，高度上限为屏幕的 80%。
 
 <!-- Debug: 2026-12-12 19:21 - 双层波浪和低频联动 -->
-面积图的后层以 140 ms 时间常数跟随主波，目标高度为主波的 90%，色相偏移 15°。轮廓内侧带柔和光晕。中心频率不高于 160 Hz 的频段峰值平滑驱动流光速度、饱和度与亮度，两层共用同一份 FFT 结果。
+面积图的后层以 140 ms 时间常数跟随主波，目标高度为主波的 90%，色相偏移 15°。轮廓内侧带柔和光晕。默认将 160 Hz 以下（含）的低音强度与 Spectral Flux 包络等权混合，平滑驱动流光速度与光晕。通量取 Tilt、AGC 和平滑前的对数频谱正差分，按自适应阈值提取瞬态，保持 30 ms、以 140 ms 时间常数衰减，静音清零。它反映声音起始变化，不估算 BPM。三种模式默认使用 Oklch 色环（L=0.72，C 上限 0.14），越出 sRGB 色域时降低色度。
 
 <!-- Debug: 2026-12-12 19:43 - 下调面积图低频补偿 -->
-面积图按中心频率在对数轴上平滑插值视觉增益，20 Hz 和 150 Hz 处 +1.5 dB，60 Hz 处 +2.5 dB，300 Hz 至 2 kHz 保持原样，16 kHz 处 +12 dB。默认量程下，低于 −54 dB 不加增益，到 −42 dB 逐渐恢复全量补偿。2 至 16 kHz 之间，平滑后的高度逐步混入最多 55% 的未做空间平滑的高度。仅改变显示，不改变音频和 DSP 快照。
+启用固定增益时，面积图按中心频率在对数轴上平滑插值视觉增益，20 Hz 和 150 Hz 处 +1.5 dB，60 Hz 处 +2.5 dB，300 Hz 至 2 kHz 保持原样，16 kHz 处 +12 dB。默认量程下，低于 −54 dB 不加增益，到 −42 dB 逐渐恢复全量补偿。2 至 16 kHz 之间，平滑后的高度逐步混入最多 55% 的未做空间平滑的高度。仅改变显示，不改变音频和 DSP 快照。
 
 ### Bars
 
@@ -241,7 +263,7 @@ SLEEPING
 
 ### Curve
 
-与 Bars 共享完全相同的频谱快照，只改变几何构造：
+与 Bars 共享频谱快照。采用五点平滑与单调 Hermite 插值，中心线高度上限为 80%，用约 3 个逻辑像素宽的抗锯齿彩虹条带绘制。
 
 ```text
         ╭──╮
@@ -437,13 +459,13 @@ GDK_BACKEND=x11 fft-plug     # 仅作对照：layer-shell 在 X11 下不可用�
 - 左右 anchor 的全宽 layer-shell surface，默认高度为 320 logical px；
 - `--debug` 低频诊断输出，包含 `audio.sessions`、`audio.reconnects`、callback、PCM、DSP frame、`dsp.snapshot_age_ms`、activity、render frame、`render.frame_age_ms` 和实际 surface 尺寸，以及启动时一次的 `gl.vendor`/`gl.renderer`/`gl.version`；
 - 静音 `ACTIVE -> DECAYING -> SLEEPING -> ACTIVE` 状态；
-- Bars 的程序化连续彩虹流光（30 s 色相周期、HSL finite/clamp）、半透明材质与顶部高光；Curve 保持原有固定配色和频谱语义；
+- Bars 的程序化连续彩虹流光（30 s 色相周期）、半透明材质与顶部高光，以及 Curve 抗锯齿彩色条带；
 - 静音、单频、多频、多声道、极低幅值、不同采样率、窗长归一化、边界输入、attack/release profile 和 worker 唤醒测试；
 - 彩虹 phase 的刷新率分割等价、回绕、非有限输入和 RGB 范围测试；
 - Bars 顶点数量/有限性、材质与生命周期 alpha 分离，以及 ACTIVE/DECAYING/SLEEPING phase 行为测试；
 - `cargo test --all-targets --all-features` 的纯逻辑测试覆盖 DSP、pipeline（含 snapshot age）、renderer（含 frame age）和彩虹颜色逻辑，共 32 个测试。
 
-本轮已完成的真实桌面验收：
+历史 MVP 真实桌面验收（不覆盖 2026-12-25 新增的音频与视觉改动）：
 
 <!-- AI Fix - 2026-11-13 13:51 - 泛化本机音频设备信息 -->
 - 440 Hz 测试音 `peak=0.350`、DSP band 峰值 404.1 Hz（band index 3）、snapshot age 2–5 ms；
@@ -464,7 +486,7 @@ GDK_BACKEND=x11 fft-plug     # 仅作对照：layer-shell 在 X11 下不可用�
 
 MVP 稳定后再评估：
 
-- Oklch/Oklab 感知均衡色环（仅在真实 A/B 证明 HSL 亮度不一致后评估）、壁纸/专辑取色；
+- Oklch 与 HSL 的真实音乐和桌面 A/B 验收、壁纸/专辑取色；
 - glow / bloom；
 - waveform / mirror / radial；
 - 多显示器独立 surface；

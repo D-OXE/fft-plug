@@ -47,6 +47,8 @@ Thumbs.db
 core
 core.*
 
+*plan/*
+*plans/*
 # 说明：
 # - Cargo.toml / Cargo.lock 必须提交：这是可执行程序，不是被依赖的库，
 #   锁定依赖版本才能复现构建。

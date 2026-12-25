@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
-use crate::dsp::{Analyzer, BandAggregation, DspConfig, DspError, SpectrumSnapshot};
+use crate::dsp::{
+    AnalysisOptions, Analyzer, BandAggregation, DcBlocker, DspConfig, DspError, SpectrumSnapshot,
+};
 
 pub const PCM_RING_SLOTS: usize = 8;
 pub const MAX_PCM_FRAMES: usize = 8192;
@@ -470,6 +472,21 @@ impl Pipeline {
         config: DspConfig,
         aggregation: BandAggregation,
     ) -> Result<Arc<Self>, PipelineError> {
+        Self::start_with_options(
+            config,
+            AnalysisOptions {
+                aggregation,
+                ..Default::default()
+            },
+        )
+    }
+
+    // Debug: 2026-12-25 16:52 - 仅把分析选项发送给 worker，保持回调不变
+    pub fn start_with_options(
+        config: DspConfig,
+        options: AnalysisOptions,
+    ) -> Result<Arc<Self>, PipelineError> {
+        options.transform_size(config.fft_size)?;
         let ring = Arc::new(PcmRing::new(MAX_PCM_FRAMES)?);
         let snapshots = Arc::new(SnapshotStore::new());
         let activity = Arc::new(ActivitySignal::new());
@@ -491,7 +508,7 @@ impl Pipeline {
                     worker_stop,
                     config,
                     worker_metrics,
-                    aggregation,
+                    options,
                 )
             })
             .map_err(PipelineError::Worker)?;
@@ -633,8 +650,11 @@ fn run_dsp_worker(
     stop: Arc<AtomicBool>,
     config: DspConfig,
     metrics: Arc<PipelineMetrics>,
-    aggregation: BandAggregation,
+    options: AnalysisOptions,
 ) {
+    // Debug: 2026-12-25 16:52 - 复用去直流缓冲，睡眠期间继续检测声音
+    let mut filtered = vec![0.0; MAX_PCM_FRAMES];
+    let mut dc = DcBlocker::default();
     let mut analyzer: Option<Analyzer> = None;
     let mut silence = SilenceTracker::sleeping();
 
@@ -646,6 +666,7 @@ fn run_dsp_worker(
             if ring.take_discontinuity()
                 && let Some(analyzer) = analyzer.as_mut()
             {
+                dc = DcBlocker::new(analyzer.sample_rate());
                 analyzer.reset();
             }
             let processed = ring.with_next(|block| {
@@ -659,21 +680,13 @@ fn run_dsp_worker(
                     .as_ref()
                     .is_none_or(|current: &Analyzer| current.sample_rate() != sample_rate)
                 {
-                    analyzer =
-                        Analyzer::new_with_aggregation(sample_rate, config.clone(), aggregation)
-                            .ok();
+                    dc = DcBlocker::new(sample_rate);
+                    analyzer = Analyzer::with_options(sample_rate, config.clone(), options).ok();
                 }
 
-                let peak = samples
-                    .iter()
-                    .map(|sample| {
-                        if sample.is_finite() {
-                            sample.abs()
-                        } else {
-                            0.0
-                        }
-                    })
-                    .fold(0.0_f32, f32::max);
+                // Debug: 2026-12-25 16:52 - 休眠与分析使用同一份滤波后的样本
+                let samples_out = &mut filtered[..samples.len()];
+                let peak = dc.filter(samples, samples_out);
                 let previous_state = silence.state();
                 let elapsed = samples.len() as f32 / sample_rate as f32;
                 let state = silence.advance(peak, elapsed);
@@ -689,7 +702,7 @@ fn run_dsp_worker(
                 let Some(analyzer) = analyzer.as_mut() else {
                     return;
                 };
-                if let Ok(Some(snapshot)) = analyzer.process(samples) {
+                if let Ok(Some(snapshot)) = analyzer.process(samples_out) {
                     if let Some(peak) = snapshot.bands.iter().max_by(|left, right| {
                         left.normalized_level
                             .partial_cmp(&right.normalized_level)
@@ -817,6 +830,7 @@ mod tests {
         assert!(store.age().is_none());
 
         store.publish(crate::dsp::SpectrumSnapshot {
+            onset_flux: 0.0,
             sample_rate: 48_000,
             frame_index: 7,
             bands: vec![crate::dsp::FrequencyBand {
@@ -836,5 +850,22 @@ mod tests {
     fn pipeline_shutdown_unparks_idle_worker() {
         let pipeline = Pipeline::start(DspConfig::default()).expect("worker should start");
         pipeline.shutdown();
+    }
+
+    // Debug: 2026-12-25 16:54 - 带偏置的静音仍可睡眠并唤醒
+    #[test]
+    fn biased_silence_sleeps_then_wakes_on_tone() {
+        let mut dc = DcBlocker::new(48000);
+        let mut tracker = SilenceTracker::sleeping();
+        let mut output = [0.0; 480];
+        for _ in 0..100 {
+            tracker.advance(dc.filter(&[0.1; 480], &mut output), 0.01);
+        }
+        assert_eq!(tracker.state(), ActivityState::Sleeping);
+        let tone: [f32; 480] = std::array::from_fn(|i| 0.1 + 0.01 * (0.1 * i as f32).sin());
+        assert_eq!(
+            tracker.advance(dc.filter(&tone, &mut output), 0.01),
+            ActivityState::Active
+        );
     }
 }
